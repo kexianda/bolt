@@ -32,7 +32,150 @@ class AggBasic : public OperatorTestBase {
     OperatorTestBase::SetUp();
     filesystems::registerLocalFileSystem();
   }
+
+  void testAvg(bool hashAdaptivityEnabled);
 };
+
+void AggBasic::testAvg(bool hashAdaptivityEnabled) {
+  const auto decimalType = DECIMAL(25, 2);
+  const auto input = makeRowVector(
+      {"k1", "k2", "int_value", "decimal_val"},
+      {makeNullableFlatVector<int64_t>({1, 2, std::nullopt, 2}),
+       makeNullableFlatVector<std::string>(
+           {"aaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbb",
+            std::nullopt,
+            "bbbbbbbbbbbbbb"}),
+       makeNullableFlatVector<int64_t>({100, 200, std::nullopt, 210}),
+       makeNullableFlatVector<int128_t>(
+           {10000, 20000, std::nullopt, 21000}, decimalType)});
+  const auto secondInput = makeRowVector(
+      {"k1", "k2", "int_value", "decimal_val"},
+      {makeFlatVector<int64_t>({1, 2, 9, 2}),
+       makeFlatVector<std::string>(
+           {"aaaaaaaaaaaaaa", "bbbbbbbbbbbbbb", "dddd", "bbbbbbbbbbbbbb"}),
+       makeFlatVector<int64_t>({100, 200, 900, 220}),
+       makeFlatVector<int128_t>({10000, 20000, 90000, 22000}, decimalType)});
+  const auto expected = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, 2, std::nullopt, 9}),
+      makeNullableFlatVector<std::string>(
+          {"aaaaaaaaaaaaaa", "bbbbbbbbbbbbbb", std::nullopt, "dddd"}),
+      makeNullableFlatVector<double>({100.0, 207.5, std::nullopt, 900.0}),
+      makeNullableFlatVector<int128_t>(
+          {10000, 20750, std::nullopt, 90000}, decimalType),
+  });
+  const std::vector<std::string> aggregates = {
+      "avg(int_value)", "avg(decimal_val)"};
+
+  const auto partialToFinal = PlanBuilder()
+                                  .values({input, secondInput})
+                                  .partialAggregation({"k1", "k2"}, aggregates)
+                                  .finalAggregation()
+                                  .planNode();
+  const auto task =
+      AssertQueryBuilder(partialToFinal)
+          .maxDrivers(1)
+          .config(
+              core::QueryConfig::kHashAdaptivityEnabled, hashAdaptivityEnabled)
+          .assertResults(expected);
+  const auto expectedHashMode = hashAdaptivityEnabled
+      ? "hashtable.hashModeArray"
+      : "hashtable.hashModeHash";
+  int32_t numAggregations = 0;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& operatorStats : pipeline.operatorStats) {
+      if (operatorStats.operatorType != "Aggregation" &&
+          operatorStats.operatorType != "PartialAggregation") {
+        continue;
+      }
+      ASSERT_EQ(operatorStats.runtimeStats.count(expectedHashMode), 1);
+      EXPECT_EQ(operatorStats.runtimeStats.at(expectedHashMode).sum, 1);
+      ++numAggregations;
+    }
+  }
+  EXPECT_EQ(numAggregations, 2);
+}
+
+TEST_F(AggBasic, avgHash) {
+  testAvg(/*hashAdaptivityEnabled=*/false);
+}
+
+TEST_F(AggBasic, avgArray) {
+  testAvg(/*hashAdaptivityEnabled=*/true);
+}
+
+TEST_F(AggBasic, avgNormalizedKey) {
+  constexpr vector_size_t kNumGroups = 2048;
+  // The combined key ranges exceed the array hash capacity but fit in 64 bits.
+  const auto makeInput = [&](int64_t value) {
+    return makeRowVector(
+        {"k1", "k2", "value"},
+        {makeFlatVector<int64_t>(
+             kNumGroups, [](auto row) { return row % 1024; }),
+         makeFlatVector<int64_t>(kNumGroups, [](auto row) { return row; }),
+         makeFlatVector<int64_t>(
+             kNumGroups, [value](auto row) { return value; })});
+  };
+  const auto expected = makeRowVector({
+      makeFlatVector<int64_t>(kNumGroups, [](auto row) { return row % 1024; }),
+      makeFlatVector<int64_t>(kNumGroups, [](auto row) { return row; }),
+      makeFlatVector<double>(kNumGroups, [](auto row) { return 20.0; }),
+  });
+  const auto partialToFinal =
+      PlanBuilder()
+          .values({makeInput(10), makeInput(30)})
+          .partialAggregation({"k1", "k2"}, {"avg(value)"})
+          .finalAggregation()
+          .planNode();
+  const auto task = AssertQueryBuilder(partialToFinal)
+                        .maxDrivers(1)
+                        .config(core::QueryConfig::kHashAdaptivityEnabled, true)
+                        .assertResults(expected);
+
+  const std::string expectedHashMode = "hashtable.hashModeNormalizedKey";
+  int32_t numAggregations = 0;
+  for (const auto& pipeline : task->taskStats().pipelineStats) {
+    for (const auto& operatorStats : pipeline.operatorStats) {
+      if (operatorStats.operatorType != "Aggregation" &&
+          operatorStats.operatorType != "PartialAggregation") {
+        continue;
+      }
+      ASSERT_EQ(operatorStats.runtimeStats.count(expectedHashMode), 1);
+      EXPECT_EQ(operatorStats.runtimeStats.at(expectedHashMode).sum, 1);
+      ++numAggregations;
+    }
+  }
+  EXPECT_EQ(numAggregations, 2);
+}
+
+TEST_F(AggBasic, sum) {
+  const auto input = makeRowVector(
+      {"id", "double_value", "decimal_value"},
+      {makeFlatVector<int64_t>({0, 0, 1, 1, 1}),
+       makeNullableFlatVector<double>({1.0, 2.0, -1.5, 5.0, std::nullopt}),
+       makeNullableFlatVector<int128_t>(
+           {100, 200, -150, 500, std::nullopt}, DECIMAL(25, 2))});
+  const auto secondInput = makeRowVector(
+      {"id", "double_value", "decimal_value"},
+      {makeFlatVector<int64_t>({0, 1, 1}),
+       makeNullableFlatVector<double>({6.0, 2.5, std::nullopt}),
+       makeNullableFlatVector<int128_t>(
+           {600, 250, std::nullopt}, DECIMAL(25, 2))});
+  const auto expected = makeRowVector({
+      makeFlatVector<int64_t>({0, 1}),
+      makeFlatVector<double>({9.0, 6.0}),
+      makeFlatVector<int128_t>({900, 600}, DECIMAL(38, 2)),
+  });
+  const std::vector<std::string> aggregates = {
+      "sum(double_value)", "sum(decimal_value)"};
+
+  const auto partialToFinal = PlanBuilder()
+                                  .values({input, secondInput})
+                                  .partialAggregation({"id"}, aggregates)
+                                  .finalAggregation()
+                                  .planNode();
+  AssertQueryBuilder(partialToFinal).assertResults(expected);
+}
 
 TEST_F(AggBasic, simpleAggregates) {
   const auto decimalType = DECIMAL(25, 2);

@@ -7,11 +7,12 @@
 字段与对应 null bit 的距离可能很远，对 CPU cache 不友好。
 
 新设计将 null bits 分散到字段附近：
-- keys 和 payload（accumulators / dependent columns）分别按最多 8 个字段分组。
-- 每组使用一个 byte 存放 null bits，优先复用该组可用的 alignment padding。
-- 没有可用 padding 时，插入一个 null byte，使它到组内所有字段的 byte distance 之和最小。
-- free flag  和可选 probed bit 位于 keys 的最后一个bitmap 的后面，如果byte够用，复用，不够增加一个byte。
-- 把[next same-key row]放到 keys 的最后一个bitmap 的后面，避免多一次random access。
+- keys 和 payload 的 null bits 分开
+- keys 或 payload（accumulators / dependent columns）都按最多 8 个字段分组。每组使用一个 byte 存放 null bits。
+- 如果分组内有alignment padding，把null bits byte放到alignment padding内。
+  没有可用 padding 时，插入一个 null byte，使它到组内所有字段的 byte distance 之和最小。
+- RowContainer的free flag 和可选 probed bit 位于 keys 的最后一个bitmap 的后面，如果byte够用，复用，不够增加一个byte。
+- 把[next same-key row]放到 keys 的最后一个bitmap 的后面。
 
 
 ## 现有实现与约束

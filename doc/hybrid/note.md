@@ -63,3 +63,28 @@ struct SumCount {
   int64_t count{0};
 };
 ```
+
+有如下query
+select k1, k2, avg(int_value), avg(decimal_val) GROUP BY k1, k2;
+
+inputs有两个batches:
+
+|  key1 | key2              |  int_value |decimal_val |
+|---------------------------|------------|------------|
+|  1    | aaaaaaaaaaaaaa    | 100        | 100.00     |
+|  2    | bbbbbbbbbbbbbb    | 200        | 200.00     |
+|  null | null              | null       |   null     |
+| 2     | bbbbbbbbbbbbbb    | 210        |   210.0    |
+
+|  key1 | key2              |  int_value |decimal_val |
+|---------------------------|------------|------------|
+|  1    | aaaaaaaaaaaaaa    | 100        | 100.00     |
+|  2    | bbbbbbbbbbbbbb    | 200        | 200.00     |
+|  9    | dddd              | 900       |   900.0     |
+|  2    | bbbbbbbbbbbbbb    | 220        |   220.0    |
+
+根据上面逻辑，详细画出在
+prepareForGroupProbe 过程 lookup_ 的数据变化
+groupProbe  lookup_ 的数据变化
+
+agg-function->addRawInput 过程， RowContainer里的数据memory layout情况

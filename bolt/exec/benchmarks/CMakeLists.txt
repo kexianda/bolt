@@ -80,6 +80,9 @@ target_link_libraries(
     GTest::gtest_main
 )
 
+add_executable(bolt_wide_aggregation_layout_benchmark WideAggregationLayoutBenchmark.cpp)
+target_link_libraries(bolt_wide_aggregation_layout_benchmark PRIVATE bolt_testutils)
+
 add_executable(
   bolt_hash_aggregation_string_allocation_benchmark
   HashAggregationStringAllocationBenchmark.cpp

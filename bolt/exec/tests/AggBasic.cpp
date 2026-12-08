@@ -33,10 +33,10 @@ class AggBasic : public OperatorTestBase {
     filesystems::registerLocalFileSystem();
   }
 
-  void testAvg(bool hashAdaptivityEnabled);
+  void testAvg(bool hashAdaptivityEnabled, bool useNewLayout = true);
 };
 
-void AggBasic::testAvg(bool hashAdaptivityEnabled) {
+void AggBasic::testAvg(bool hashAdaptivityEnabled, bool useNewLayout) {
   const auto decimalType = DECIMAL(25, 2);
   const auto input = makeRowVector(
       {"k1", "k2", "int_value", "decimal_val"},
@@ -75,6 +75,7 @@ void AggBasic::testAvg(bool hashAdaptivityEnabled) {
   const auto task =
       AssertQueryBuilder(partialToFinal)
           .maxDrivers(1)
+          .config(core::QueryConfig::kUseNewRowContainerLayout, useNewLayout)
           .config(
               core::QueryConfig::kHashAdaptivityEnabled, hashAdaptivityEnabled)
           .assertResults(expected);
@@ -98,6 +99,10 @@ void AggBasic::testAvg(bool hashAdaptivityEnabled) {
 
 TEST_F(AggBasic, avgHash) {
   testAvg(/*hashAdaptivityEnabled=*/false);
+}
+
+TEST_F(AggBasic, avgLegacyLayout) {
+  testAvg(/*hashAdaptivityEnabled=*/false, /*useNewLayout=*/false);
 }
 
 TEST_F(AggBasic, avgArray) {

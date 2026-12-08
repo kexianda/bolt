@@ -48,14 +48,16 @@ class SortedAggregations {
   SortedAggregations(
       const std::vector<const AggregateInfo*>& aggregates,
       const RowTypePtr& inputType,
-      memory::MemoryPool* pool);
+      memory::MemoryPool* pool,
+      bool useNewMemoryLayout = true);
 
   /// Create a SortedAggregations instance using aggregation infos. Return null
   /// if there is no sorted aggregation.
   static std::unique_ptr<SortedAggregations> create(
       const std::vector<AggregateInfo>& aggregates,
       const RowTypePtr& inputType,
-      memory::MemoryPool* pool);
+      memory::MemoryPool* pool,
+      bool useNewMemoryLayout = true);
 
   /// Returns metadata about the accumulator used to store lists of input rows.
   Accumulator accumulator() const;

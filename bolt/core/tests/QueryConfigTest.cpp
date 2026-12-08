@@ -117,6 +117,16 @@ TEST_F(QueryConfigTest, parquetRepDefStreamingWindowSize) {
   EXPECT_EQ(queryCtx->queryConfig().parquetRepDefStreamingWindowSize(), 0);
 }
 
+TEST_F(QueryConfigTest, useNewRowContainerLayout) {
+  auto queryCtx = QueryCtx::create(nullptr, QueryConfig{{}});
+  ASSERT_TRUE(queryCtx->queryConfig().useNewRowContainerLayout());
+
+  std::unordered_map<std::string, std::string> configData(
+      {{QueryConfig::kUseNewRowContainerLayout, "false"}});
+  queryCtx = QueryCtx::create(nullptr, QueryConfig{std::move(configData)});
+  ASSERT_FALSE(queryCtx->queryConfig().useNewRowContainerLayout());
+}
+
 TEST_F(QueryConfigTest, useMonoAlloc) {
   auto queryCtx = QueryCtx::create(nullptr, QueryConfig{{}});
   ASSERT_TRUE(queryCtx->queryConfig().useMonoAlloc());

@@ -181,6 +181,11 @@ class QueryConfig {
   static constexpr const char* kHashAggregationCompositeOutputEnabled =
       "hashaggregation_composite_output_enabled";
 
+  // Use grouped null bitmaps in RowContainer. Disable for the legacy contiguous
+  // bitmap.
+  static constexpr const char* kUseNewRowContainerLayout =
+      "use_new_row_container_layout";
+
   // Store row strings in per-container monotonic resources for aggregation,
   // hash join and sorting. Individual row erasure does not reclaim strings;
   // clearing or destroying the container releases them.
@@ -957,6 +962,10 @@ class QueryConfig {
 
   bool isHashAggregationCompositeOutputEnabled() const {
     return get<bool>(kHashAggregationCompositeOutputEnabled, false);
+  }
+
+  bool useNewRowContainerLayout() const {
+    return get<bool>(kUseNewRowContainerLayout, true);
   }
 
   bool useMonoAlloc() const {

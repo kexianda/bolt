@@ -102,7 +102,8 @@ WindowBuild::WindowBuild(
     const common::SpillConfig* spillConfig,
     tsan_atomic<bool>* nonReclaimableSection,
     uint64_t spillMemoryThreshold,
-    bool enableJit)
+    bool enableJit,
+    bool useNewMemoryLayout)
     : spillConfig_{spillConfig},
       nonReclaimableSection_{nonReclaimableSection},
       decodedInputVectors_(windowNode->inputType()->size()),
@@ -126,7 +127,10 @@ WindowBuild::WindowBuild(
   data_ = std::make_unique<RowContainer>(
       slice(inputType_->children(), 0, numKeys),
       slice(inputType_->children(), numKeys, inputType_->size()),
-      pool);
+      false,
+      pool,
+      RowContainer::RowContainerParam{
+          .useNewMemoryLayout = useNewMemoryLayout});
 
   for (auto i = 0; i < numPartitionKeys; ++i) {
     partitionKeyInfo_.push_back(std::make_pair(i, core::SortOrder{true, true}));

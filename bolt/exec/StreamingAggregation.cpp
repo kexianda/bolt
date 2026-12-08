@@ -83,8 +83,11 @@ void StreamingAggregation::initialize() {
       *aggregationNode_, *operatorCtx_, numKeys, expressionEvaluator, true);
 
   // Setup SortedAggregations.
-  sortedAggregations_ =
-      SortedAggregations::create(aggregates_, inputType, pool());
+  sortedAggregations_ = SortedAggregations::create(
+      aggregates_,
+      inputType,
+      pool(),
+      operatorCtx_->driverCtx()->queryConfig().useNewRowContainerLayout());
 
   distinctAggregations_.reserve(aggregates_.size());
   for (auto& aggregate : aggregates_) {
@@ -385,7 +388,11 @@ std::unique_ptr<RowContainer> StreamingAggregation::makeRowContainer(
       false,
       false,
       false /*useListRowIndex*/,
-      pool());
+      pool(),
+      RowContainer::RowContainerParam{
+          .useNewMemoryLayout = operatorCtx_->driverCtx()
+                                    ->queryConfig()
+                                    .useNewRowContainerLayout()});
 }
 
 void StreamingAggregation::initializeNewGroups(size_t numPrevGroups) {

@@ -46,14 +46,16 @@ SortWindowBuild::SortWindowBuild(
     const common::SpillConfig* spillConfig,
     tsan_atomic<bool>* nonReclaimableSection,
     uint64_t spillMemoryThreshold,
-    bool enableJit)
+    bool enableJit,
+    bool useNewMemoryLayout)
     : WindowBuild(
           node,
           pool,
           spillConfig,
           nonReclaimableSection,
           spillMemoryThreshold,
-          enableJit),
+          enableJit,
+          useNewMemoryLayout),
       pool_(pool),
       comparator_(sortKeyInfo_, data_.get()) {
   BOLT_CHECK_NOT_NULL(pool_);
@@ -87,7 +89,10 @@ SortWindowBuild::SortWindowBuild(
           0, // minTableSizeForParallelJoinBuild
           pool_,
           nullptr,
-          false);
+          false,
+          false,
+          false,
+          useNewMemoryLayout);
       partitionOffset_ =
           table_->rows()->columnAt(node->partitionKeys().size()).offset();
       lookup_ = std::make_unique<HashLookup>(table_->hashers());

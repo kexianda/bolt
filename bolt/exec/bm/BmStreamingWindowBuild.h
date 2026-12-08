@@ -36,7 +36,8 @@ class BmStreamingWindowBuild : public exec::WindowBuild {
       tsan_atomic<bool>* nonReclaimableSection,
       uint64_t spillMemoryThreshold,
       bool enableJit,
-      std::shared_ptr<memory::bm::BufferManager> bufferManager);
+      std::shared_ptr<memory::bm::BufferManager> bufferManager,
+      bool useNewMemoryLayout = true);
 
   /// Null until the first non-empty input; retained after finish().
   memory::MemoryPool* allocationPool() const {

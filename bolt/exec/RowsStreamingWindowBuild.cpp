@@ -40,14 +40,16 @@ RowsStreamingWindowBuild<needSort>::RowsStreamingWindowBuild(
     const common::SpillConfig* spillConfig,
     tsan_atomic<bool>* nonReclaimableSection,
     uint64_t spillMemoryThreshold,
-    bool enableJit)
+    bool enableJit,
+    bool useNewMemoryLayout)
     : WindowBuild(
           windowNode,
           pool,
           spillConfig,
           nonReclaimableSection,
           spillMemoryThreshold,
-          enableJit) {}
+          enableJit,
+          useNewMemoryLayout) {}
 
 template <bool needSort>
 void RowsStreamingWindowBuild<needSort>::buildNextInputOrPartition(

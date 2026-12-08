@@ -76,7 +76,8 @@ class SortWindowBuild : public WindowBuild {
       const common::SpillConfig* spillConfig,
       tsan_atomic<bool>* nonReclaimableSection,
       uint64_t spillMemoryThreshold,
-      bool enableJit);
+      bool enableJit,
+      bool useNewMemoryLayout = true);
 
   bool needsInput() override {
     // No partitions are available yet, so can consume input rows.

@@ -164,7 +164,8 @@ void Window::setRowsStreamingWindowBuild(
       spillConfig,                                          \
       &nonReclaimableSection_,                              \
       spillThreshold,                                       \
-      enableJit_)
+      enableJit_,                                           \
+      operatorCtx_->driverCtx()->queryConfig().useNewRowContainerLayout())
 
   if (needSort_) {
     windowBuild_ = ROWS_STREAMING_WINDOW_BUILD_CTR(true);
@@ -186,7 +187,8 @@ void Window::setStreamingWindowBuild(
       spillConfig,                   \
       &nonReclaimableSection_,       \
       spillThreshold,                \
-      enableJit_)
+      enableJit_,                    \
+      operatorCtx_->driverCtx()->queryConfig().useNewRowContainerLayout())
 
   if (needSort_) {
     LOG(INFO) << "SortWindowBuild";
@@ -200,7 +202,8 @@ void Window::setStreamingWindowBuild(
         spillConfig,
         &nonReclaimableSection_,
         spillThreshold,
-        enableJit_);
+        enableJit_,
+        operatorCtx_->driverCtx()->queryConfig().useNewRowContainerLayout());
     windowBuildKind_ = WindowBuildKind::kStreaming;
   }
 }
@@ -220,7 +223,8 @@ void Window::setSpillableWindowBuild(
       maxBatchRows,                                     \
       preferredBatchBytes,                              \
       spillThreshold,                                   \
-      enableJit_)
+      enableJit_,                                       \
+      operatorCtx_->driverCtx()->queryConfig().useNewRowContainerLayout())
 
   if (needSort_) {
     windowBuild_ = SPILLABLE_WINDOW_BUILD_CTR(true);
@@ -253,7 +257,8 @@ void Window::setBmStreamingWindowBuild(
       &nonReclaimableSection_,
       spillThreshold,
       enableJit_,
-      std::move(bufferManager));
+      std::move(bufferManager),
+      operatorCtx_->driverCtx()->queryConfig().useNewRowContainerLayout());
   windowBuildKind_ = WindowBuildKind::kBmStreaming;
   windowBuild_->setIgnorePeer(ignorePeer);
   isBmStreamingWindowBuild_ = true;

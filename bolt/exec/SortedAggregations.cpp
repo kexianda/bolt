@@ -85,7 +85,8 @@ struct RowPointers {
 SortedAggregations::SortedAggregations(
     const std::vector<const AggregateInfo*>& aggregates,
     const RowTypePtr& inputType,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    bool useNewMemoryLayout) {
   // Collect inputs and sorting keys from all aggregates.
   std::unordered_set<column_index_t> allInputs;
   for (const auto* aggregate : aggregates) {
@@ -118,7 +119,13 @@ SortedAggregations::SortedAggregations(
     inputs_.push_back(input);
   }
 
-  inputData_ = std::make_unique<RowContainer>(types, pool);
+  inputData_ = std::make_unique<RowContainer>(
+      types,
+      std::vector<TypePtr>{},
+      false,
+      pool,
+      RowContainer::RowContainerParam{
+          .useNewMemoryLayout = useNewMemoryLayout});
   decodedInputs_.resize(inputs_.size());
 
   for (const auto& aggregate : aggregates) {
@@ -134,7 +141,8 @@ SortedAggregations::SortedAggregations(
 std::unique_ptr<SortedAggregations> SortedAggregations::create(
     const std::vector<AggregateInfo>& aggregates,
     const RowTypePtr& inputType,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    bool useNewMemoryLayout) {
   std::vector<const AggregateInfo*> sortedAggs;
   for (auto& aggregate : aggregates) {
     if (!aggregate.sortingKeys.empty()) {
@@ -149,7 +157,8 @@ std::unique_ptr<SortedAggregations> SortedAggregations::create(
     return nullptr;
   }
 
-  return std::make_unique<SortedAggregations>(sortedAggs, inputType, pool);
+  return std::make_unique<SortedAggregations>(
+      sortedAggs, inputType, pool, useNewMemoryLayout);
 }
 
 SortedAggregations::SortingSpec SortedAggregations::toSortingSpec(

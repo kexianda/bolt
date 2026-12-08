@@ -63,7 +63,10 @@ RowNumber::RowNumber(
         0, // minTableSizeForParallelJoinBuild
         pool(),
         nullptr,
-        enableJitRowEqVectors);
+        enableJitRowEqVectors,
+        /*useMonotonicStringAllocation=*/false,
+        /*hybridMode=*/false,
+        driverCtx->queryConfig().useNewRowContainerLayout());
     lookup_ =
         std::make_unique<HashLookup>(table_->hashers(), enableJitRowEqVectors);
 

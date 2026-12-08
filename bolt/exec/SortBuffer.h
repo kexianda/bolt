@@ -60,7 +60,8 @@ class SortBuffer : public SortBufferBase {
       uint64_t spillMemoryThreshold = 0,
       OperatorCtx* operatorCtx = nullptr,
       bool hybridSortEnabled = false,
-      bool scatteredModeEnabled = false);
+      bool scatteredModeEnabled = false,
+      bool useNewMemoryLayout = true);
 
   ~SortBuffer() override;
 

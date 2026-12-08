@@ -150,7 +150,11 @@ TopNRowNumber::TopNRowNumber(
               inputType_->children(),
               spillCompareFlags_.size(),
               inputType_->size()),
-          pool())),
+          /*useListRowIndex=*/false,
+          pool(),
+          RowContainer::RowContainerParam{
+              .useNewMemoryLayout =
+                  driverCtx->queryConfig().useNewRowContainerLayout()})),
       comparator_(
           inputType_,
           node->sortingKeys(),
@@ -182,7 +186,10 @@ TopNRowNumber::TopNRowNumber(
         0, // minTableSizeForParallelJoinBuild
         pool(),
         nullptr,
-        false); // support it later
+        /*enableJit=*/false,
+        /*useMonotonicStringAllocation=*/false,
+        /*hybridMode=*/false,
+        driverCtx->queryConfig().useNewRowContainerLayout());
     partitionOffset_ = table_->rows()->columnAt(numKeys).offset();
     table_->setMayErase(true);
     lookup_ = std::make_unique<HashLookup>(table_->hashers());

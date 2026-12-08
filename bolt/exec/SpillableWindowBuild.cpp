@@ -30,14 +30,16 @@ SpillableWindowBuild<needSort>::SpillableWindowBuild(
     const uint32_t maxBatchRows,
     uint64_t preferredOutputBatchBytes,
     uint64_t spillMemoryThreshold,
-    bool enableJit)
+    bool enableJit,
+    bool useNewMemoryLayout)
     : WindowBuild(
           windowNode,
           pool,
           spillConfig,
           nonReclaimableSection,
           spillMemoryThreshold,
-          enableJit),
+          enableJit,
+          useNewMemoryLayout),
       pool_(pool),
       maxBatchRows_(maxBatchRows),
       preferredOutputBatchBytes_(preferredOutputBatchBytes),

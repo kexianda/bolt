@@ -45,7 +45,14 @@ TopN::TopN(
           topNNode->id(),
           "TopN"),
       count_(topNNode->count()),
-      data_(std::make_unique<RowContainer>(outputType_->children(), pool())),
+      data_(std::make_unique<RowContainer>(
+          outputType_->children(),
+          std::vector<TypePtr>{},
+          /*useListRowIndex=*/false,
+          pool(),
+          RowContainer::RowContainerParam{
+              .useNewMemoryLayout =
+                  driverCtx->queryConfig().useNewRowContainerLayout()})),
       comparator_(
           outputType_,
           topNNode->sortingKeys(),

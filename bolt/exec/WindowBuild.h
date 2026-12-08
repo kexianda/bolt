@@ -68,7 +68,8 @@ class WindowBuild {
       const common::SpillConfig* spillConfig,
       tsan_atomic<bool>* nonReclaimableSection,
       uint64_t spillMemoryThreshold,
-      bool enableJit);
+      bool enableJit,
+      bool useNewMemoryLayout = true);
 
   virtual ~WindowBuild() = default;
 

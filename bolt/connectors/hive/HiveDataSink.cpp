@@ -394,7 +394,8 @@ HiveDataSink::HiveDataSink(
                        : nullptr),
       writerFactory_(
           dwio::common::getWriterFactory(insertTableHandle_->storageFormat())),
-      spillConfig_(connectorQueryCtx->spillConfig()) {
+      spillConfig_(connectorQueryCtx->spillConfig()),
+      useNewRowContainerLayout_(queryConfig.useNewRowContainerLayout()) {
   if (isBucketed()) {
     BOLT_USER_CHECK_LT(
         bucketCount_, maxBucketCount(), "bucketCount exceeds the limit");
@@ -748,7 +749,12 @@ HiveDataSink::maybeCreateBucketSortWriter(
       sortCompareFlags_,
       sortPool,
       writerInfo_.back()->nonReclaimableSectionHolder.get(),
-      spillConfig_);
+      spillConfig_,
+      /*spillMemoryThreshold=*/0,
+      /*operatorCtx=*/nullptr,
+      /*hybridSortEnabled=*/false,
+      /*scatteredModeEnabled=*/false,
+      useNewRowContainerLayout_);
   return std::make_unique<dwio::common::SortingWriter>(
       std::move(writer),
       std::move(sortBuffer),

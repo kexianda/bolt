@@ -100,7 +100,8 @@ HashTable<ignoreNullKeys>::HashTable(
     const std::shared_ptr<bolt::HashStringAllocator>& stringArena,
     bool enableJit,
     bool useMonotonicStringAllocation,
-    bool hybridMode)
+    bool hybridMode,
+    bool useNewMemoryLayout)
     : BaseHashTable(std::move(hashers)),
       minTableSizeForParallelJoinBuild_(minTableSizeForParallelJoinBuild),
       isJoinBuild_(isJoinBuild),
@@ -129,7 +130,8 @@ HashTable<ignoreNullKeys>::HashTable(
         pool,
         RowContainer::RowContainerParam{
             .hsaAllocator = stringArena,
-            .useMonotonicStringAllocation = useMonotonicStringAllocation});
+            .useMonotonicStringAllocation = useMonotonicStringAllocation,
+            .useNewMemoryLayout = useNewMemoryLayout});
     hybridData_ =
         std::make_unique<HybridContainer>(keys, dependentTypes, rows_.get());
   } else {
@@ -146,7 +148,8 @@ HashTable<ignoreNullKeys>::HashTable(
         pool,
         RowContainer::RowContainerParam{
             .hsaAllocator = stringArena,
-            .useMonotonicStringAllocation = useMonotonicStringAllocation});
+            .useMonotonicStringAllocation = useMonotonicStringAllocation,
+            .useNewMemoryLayout = useNewMemoryLayout});
   }
   nextOffset_ = rows_->nextOffset();
 #ifdef ENABLE_BOLT_JIT // generate JIT lazily?
@@ -177,7 +180,8 @@ HashTable<ignoreNullKeys>::HashTable(
     const std::shared_ptr<bolt::HashStringAllocator>& stringArena,
     bool enableJitRowEqVectors,
     bool useMonotonicStringAllocation,
-    bool hybridMode)
+    bool hybridMode,
+    bool useNewMemoryLayout)
     : HashTable<ignoreNullKeys>(
           std::move(hashers),
           accumulators,
@@ -191,7 +195,8 @@ HashTable<ignoreNullKeys>::HashTable(
           stringArena,
           enableJitRowEqVectors,
           useMonotonicStringAllocation,
-          hybridMode) {}
+          hybridMode,
+          useNewMemoryLayout) {}
 
 int32_t ProbeState::row() const {
   return row_;

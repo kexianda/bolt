@@ -43,7 +43,14 @@ LocalShuffle::LocalShuffle(
       gen_(seed_) {
   maxOutputRows_ = outputBatchRows(std::nullopt);
 
-  data_ = std::make_unique<RowContainer>(outputType_->children(), pool());
+  data_ = std::make_unique<RowContainer>(
+      outputType_->children(),
+      std::vector<TypePtr>{},
+      /*useListRowIndex=*/false,
+      pool(),
+      RowContainer::RowContainerParam{
+          .useNewMemoryLayout =
+              driverCtx->queryConfig().useNewRowContainerLayout()});
 }
 
 void LocalShuffle::addInput(RowVectorPtr input) {

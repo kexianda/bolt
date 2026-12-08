@@ -114,8 +114,8 @@ GroupingSet::GroupingSet(
         allAreSinglyReferenced(aggregate.inputs, channelUseCount));
   }
 
-  sortedAggregations_ =
-      SortedAggregations::create(aggregates_, inputType, &pool_);
+  sortedAggregations_ = SortedAggregations::create(
+      aggregates_, inputType, &pool_, queryConfig_.useNewRowContainerLayout());
   if (isPartial_) {
     BOLT_USER_CHECK_NULL(
         sortedAggregations_,
@@ -413,7 +413,8 @@ void GroupingSet::createHashTable() {
         nullptr,
         jitRowEqVectors,
         queryConfig_.useMonoAlloc(),
-        queryConfig_.simdHashTableEnabled());
+        queryConfig_.simdHashTableEnabled(),
+        queryConfig_.useNewRowContainerLayout());
   } else {
     table_ = HashTable<false>::createForAggregation(
         std::move(hashers_),
@@ -422,7 +423,8 @@ void GroupingSet::createHashTable() {
         nullptr,
         jitRowEqVectors,
         queryConfig_.useMonoAlloc(),
-        queryConfig_.simdHashTableEnabled());
+        queryConfig_.simdHashTableEnabled(),
+        queryConfig_.useNewRowContainerLayout());
   }
 
   RowContainer& rows = *table_->rows();
@@ -1237,7 +1239,8 @@ bool GroupingSet::getOutputWithSpill(
           &pool_,
           RowContainer::RowContainerParam{
               .hsaAllocator = table_->rows()->stringAllocatorShared(),
-              .useMonotonicStringAllocation = queryConfig_.useMonoAlloc()});
+              .useMonotonicStringAllocation = queryConfig_.useMonoAlloc(),
+              .useNewMemoryLayout = queryConfig_.useNewRowContainerLayout()});
 
       initializeAggregates(aggregates_, *mergeRows_, false);
     }
@@ -2079,7 +2082,8 @@ void GroupingSet::abandonPartialAggregation() {
       &pool_,
       RowContainer::RowContainerParam{
           .hsaAllocator = table_->rows()->stringAllocatorShared(),
-          .useMonotonicStringAllocation = queryConfig_.useMonoAlloc()});
+          .useMonotonicStringAllocation = queryConfig_.useMonoAlloc(),
+          .useNewMemoryLayout = queryConfig_.useNewRowContainerLayout()});
   initializeAggregates(aggregates_, *intermediateRows_, true);
   table_.reset();
 }

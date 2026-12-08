@@ -29,7 +29,9 @@
  */
 
 #include <cstring>
+#include <limits>
 #include <sstream>
+#include <tuple>
 #include <utility>
 #include "bolt/common/memory/MemoryResource.h"
 
@@ -74,6 +76,79 @@ static int32_t typeKindSize(TypeKind kind) {
   }
 
   return BOLT_DYNAMIC_TYPE_DISPATCH(kindSize, kind);
+}
+
+// Layout a group independently. Leading alignment gaps belong to this group;
+// padding inside an accumulator is never available to the container.
+struct LayoutField {
+  int32_t size;
+  int32_t alignment;
+};
+
+struct GroupLayout {
+  std::vector<int32_t> offsets;
+  int32_t end;
+  int32_t nullByte{-1};
+};
+
+GroupLayout layoutGroup(
+    const std::vector<LayoutField>& fields,
+    int32_t begin,
+    bool nullable) {
+  auto candidate = [&](int32_t insertion) {
+    GroupLayout layout;
+    int32_t cursor = begin;
+    for (int32_t i = 0; i < fields.size(); ++i) {
+      if (i == insertion) {
+        ++cursor;
+      }
+      cursor = bits::roundUp(cursor, fields[i].alignment);
+      layout.offsets.push_back(cursor);
+      cursor += fields[i].size;
+    }
+    layout.end = cursor + (insertion == fields.size());
+    return layout;
+  };
+  // For fixed field positions, the lower median minimizes the distance sum.
+  // Clamp it into each free interval, avoiding a scan over large padding.
+  auto placeNull = [&](GroupLayout& layout) {
+    int64_t bestDistance = std::numeric_limits<int64_t>::max();
+    int32_t cursor = begin;
+    const auto median = layout.offsets[(fields.size() - 1) / 2];
+    for (int32_t i = 0; i <= fields.size(); ++i) {
+      const auto end = i == fields.size() ? layout.end : layout.offsets[i];
+      if (cursor < end) {
+        const auto byte = std::clamp(median, cursor, end - 1);
+        int64_t distance = 0;
+        for (auto offset : layout.offsets) {
+          distance += std::abs(int64_t(byte) - offset);
+        }
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          layout.nullByte = byte;
+        }
+      }
+      if (i < fields.size()) {
+        cursor = layout.offsets[i] + fields[i].size;
+      }
+    }
+    return bestDistance;
+  };
+  auto best = candidate(-1);
+  if (!nullable || placeNull(best) != std::numeric_limits<int64_t>::max()) {
+    return best;
+  }
+  auto bestScore = std::make_tuple(std::numeric_limits<int64_t>::max(), 0, 0);
+  for (int32_t i = 0; i <= fields.size(); ++i) {
+    auto layout = candidate(i);
+    const auto distance = placeNull(layout);
+    const auto score = std::make_tuple(distance, layout.end, layout.nullByte);
+    if (score < bestScore) {
+      bestScore = score;
+      best = std::move(layout);
+    }
+  }
+  return best;
 }
 
 #if defined(__has_feature)
@@ -238,31 +313,27 @@ RowContainer::RowContainer(
     monotonicAllocator_.emplace(*monotonicMemoryResource_);
   }
 
-  // Compute the layout of the payload row.  The row has keys, null flags,
-  // accumulators, dependent fields. All fields are fixed width. If variable
-  // width data is referenced, this is done with StringView(for VARCHAR) and
-  // std::string_view(for ARRAY, MAP and ROW) pointing to the data (StringView
-  // might inline the data if it's sufficiently small). The number of bytes used
-  // by each key is determined by keyTypes[i]. Null flags are one bit per field.
-  // If nullableKeys is true there is a null flag for each key. A null bit for
-  // each accumulator and dependent field follows.  If hasProbedFlag is true,
-  // there is an extra bit to track if the row has been selected by a hash join
-  // probe. This is followed by a free bit which is set if the row is in a free
-  // list. The accumulators come next, with size given by
-  // Aggregate::accumulatorFixedWidthSize(). Dependent fields follow. These are
-  // non-key columns for hash join or order by. If there are variable length
-  // columns or accumulators, i.e. ones that allocate extra space, this space is
-  // tracked by a uint32_t after the dependent columns. If this is a hash join
-  // build side, the pointer to the next row with the same key is after the
-  // optional row size.
-  //
-  // In most cases, rows are prefixed with a normalized_key_t at index
-  // -1, 8 bytes below the pointer. This space is reserved for a 64
-  // bit unique digest of the keys for speeding up comparison. This
-  // space is reserved for the rows that are inserted before the
-  // cardinality grows too large for packing all in 64
-  // bits. 'numRowsWithNormalizedKey_' gives the number of rows with
-  // the extra field.
+  if (rowContainerParam.useNewMemoryLayout) {
+    initializeGroupedLayout(dependentTypes, hasNext, hasProbedFlag);
+  } else {
+    initializeLegacyLayout(dependentTypes, hasNext, hasProbedFlag);
+  }
+  originalNormalizedKeySize_ = hasNormalizedKeys_
+      ? bits::roundUp(sizeof(normalized_key_t), alignment_)
+      : 0;
+  normalizedKeySize_ = originalNormalizedKeySize_;
+  for (auto i = 0; i < offsets_.size(); ++i) {
+    rowColumns_.emplace_back(
+        offsets_[i],
+        (nullableKeys_ || i >= keyTypes_.size()) ? nullOffsets_[i]
+                                                 : RowColumn::kNotNullOffset);
+  }
+}
+
+void RowContainer::initializeLegacyLayout(
+    const std::vector<TypePtr>& dependentTypes,
+    bool hasNext,
+    bool hasProbedFlag) {
   int32_t offset = 0;
   int32_t nullOffset = 0;
   bool isVariableWidth = false;
@@ -274,7 +345,7 @@ RowContainer::RowContainer(
     offset += typeKindSize(type->kind());
     nullOffsets_.push_back(nullOffset);
     isVariableWidth |= !type->isFixedWidth();
-    if (nullableKeys) {
+    if (nullableKeys_) {
       ++nullOffset;
     }
     keyIndices_.emplace_back(keyIdx++);
@@ -284,7 +355,7 @@ RowContainer::RowContainer(
   // free list next pointer below the bit at 'freeFlagOffset_'.
   offset = std::max<int32_t>(offset, sizeof(void*));
   const int32_t firstAggregateOffset = offset;
-  for (const auto& accumulator : accumulators) {
+  for (const auto& accumulator : accumulators_) {
     nullOffsets_.push_back(nullOffset);
     ++nullOffset;
     isVariableWidth |= !accumulator.isFixedSize();
@@ -315,7 +386,7 @@ RowContainer::RowContainer(
   }
   const int32_t nullBytes = bits::nbytes(nullOffsets_.size());
   offset += nullBytes;
-  for (const auto& accumulator : accumulators) {
+  for (const auto& accumulator : accumulators_) {
     // Accumulator offset must be aligned by their alignment size.
     offset = bits::roundUp(offset, accumulator.alignment());
     offsets_.push_back(offset);
@@ -344,21 +415,128 @@ RowContainer::RowContainer(
     // start as 0.
     initialNulls_.resize(nullBytes, 0x0);
     // Aggregates are null on a new row.
-    const auto aggregateNullOffset = nullableKeys ? keyTypes.size() : 0;
+    const auto aggregateNullOffset = nullableKeys_ ? keyTypes_.size() : 0;
     for (int32_t i = 0; i < accumulators_.size(); ++i) {
       bits::setBit(initialNulls_.data(), i + aggregateNullOffset);
     }
   }
-  originalNormalizedKeySize_ = hasNormalizedKeys_
-      ? bits::roundUp(sizeof(normalized_key_t), alignment_)
-      : 0;
-  normalizedKeySize_ = originalNormalizedKeySize_;
-  for (auto i = 0; i < offsets_.size(); ++i) {
-    rowColumns_.emplace_back(
-        offsets_[i],
-        (nullableKeys_ || i >= keyTypes_.size()) ? nullOffsets_[i]
-                                                 : RowColumn::kNotNullOffset);
+}
+
+void RowContainer::initializeGroupedLayout(
+    const std::vector<TypePtr>& dependentTypes,
+    bool hasNext,
+    bool hasProbedFlag) {
+  // Keys and payload have independent groups of at most eight fields.
+  // Accumulators and dependents share payload groups, in that order.
+  int32_t offset = 0;
+  bool isVariableWidth = false;
+  std::vector<LayoutField> fields;
+  for (const auto& type : keyTypes_) {
+    typeKinds_.push_back(type->kind());
+    types_.push_back(type);
+    fields.push_back({typeKindSize(type->kind()), 1});
+    isVariableWidth |= !type->isFixedWidth();
+    keyIndices_.push_back(keyIndices_.size());
+    columnHasNulls_.push_back(false);
   }
+  auto appendGroups = [&](bool keys) {
+    for (int32_t begin = 0; begin < fields.size(); begin += 8) {
+      const auto count = std::min<int32_t>(8, fields.size() - begin);
+      const auto layout = layoutGroup(
+          {fields.begin() + begin, fields.begin() + begin + count},
+          offset,
+          !keys || nullableKeys_);
+      offset = layout.end;
+      offsets_.insert(
+          offsets_.end(), layout.offsets.begin(), layout.offsets.end());
+      uint8_t initial = 0;
+      for (int32_t i = 0; i < count; ++i) {
+        nullOffsets_.push_back(
+            layout.nullByte < 0 ? RowColumn::kNotNullOffset
+                                : layout.nullByte * 8 + i);
+        if (!keys && begin + i < accumulators_.size()) {
+          initial |= 1 << i;
+        }
+      }
+      if (layout.nullByte >= 0) {
+        nullBytes_.push_back(
+            {layout.nullByte, static_cast<uint8_t>((1 << count) - 1), initial});
+      }
+    }
+  };
+  appendGroups(true);
+
+  // Reuse spare bits in the last key bitmap when it survives the free-list
+  // pointer written at row offset zero. Otherwise insert a control byte.
+  const int32_t keyBits =
+      keyTypes_.empty() ? 8 : (keyTypes_.size() - 1) % 8 + 1;
+  const bool shareControl = nullableKeys_ && !nullBytes_.empty() &&
+      nullBytes_.back().offset >= sizeof(void*) &&
+      keyBits + 1 + hasProbedFlag <= 8;
+  const int32_t lastBitmap = nullBytes_.empty() ? -1 : nullBytes_.back().offset;
+  int32_t controlByte;
+  int32_t controlBit;
+  int32_t insertion;
+  if (shareControl) {
+    controlByte = lastBitmap;
+    controlBit = keyBits;
+    insertion = lastBitmap + 1;
+  } else {
+    // Tiny or non-nullable keys need space for the free-list pointer first.
+    insertion = lastBitmap >= static_cast<int32_t>(sizeof(void*))
+        ? lastBitmap + 1
+        : std::max<int32_t>(offset, sizeof(void*));
+    controlByte = insertion;
+    controlBit = 0;
+  }
+  const int32_t extra = (shareControl ? 0 : 1) + (hasNext ? sizeof(void*) : 0);
+  for (auto& fieldOffset : offsets_) {
+    if (fieldOffset >= insertion) {
+      fieldOffset += extra;
+    }
+  }
+  offset = std::max(offset, insertion) + extra;
+  if (hasProbedFlag) {
+    probedFlagOffset_ = controlByte * 8 + controlBit++;
+  }
+  freeFlagOffset_ = controlByte * 8 + controlBit;
+  if (!shareControl) {
+    nullBytes_.push_back({controlByte, 0, 0});
+  }
+  if (hasNext) {
+    nextOffset_ = insertion + (shareControl ? 0 : 1);
+  }
+
+  fields.clear();
+  for (const auto& accumulator : accumulators_) {
+    fields.push_back({accumulator.fixedWidthSize(), accumulator.alignment()});
+    isVariableWidth |= !accumulator.isFixedSize();
+    hasVariableAccumulator_ |= !accumulator.isFixedSize();
+    usesExternalMemory_ |= accumulator.usesExternalMemory();
+    alignment_ = combineAlignments(accumulator.alignment(), alignment_);
+  }
+  for (const auto& type : dependentTypes) {
+    types_.push_back(type);
+    typeKinds_.push_back(type->kind());
+    fields.push_back({typeKindSize(type->kind()), 1});
+    isVariableWidth |= !type->isFixedWidth();
+    columnHasNulls_.push_back(false);
+  }
+  appendGroups(false);
+  rowIdOffset_ = dependentTypes.empty()
+      ? offset
+      : offsets_[keyTypes_.size() + accumulators_.size()];
+  // Keep the old serialized bitmap length and logical numbering, including
+  // its reserved space for non-nullable keys and its probed/free control bits.
+  if (hasProbedFlag) {
+    nullOffsets_.push_back(probedFlagOffset_);
+  }
+  nullOffsets_.push_back(freeFlagOffset_);
+  if (isVariableWidth) {
+    rowSizeOffset_ = offset;
+    offset += sizeof(uint32_t);
+  }
+  fixedRowSize_ = bits::roundUp(offset, alignment_);
 }
 
 RowContainer::~RowContainer() {
@@ -397,9 +575,13 @@ char* RowContainer::initializeRow(char* row, bool reuse) {
     // fastest way is to set the whole row to 0.
     ::memset(row, 0, fixedRowSize_);
   }
-  if (!nullOffsets_.empty()) {
+  if (initialNulls_.empty()) {
+    for (const auto& byte : nullBytes_) {
+      row[byte.offset] = byte.initialValue;
+    }
+  } else {
     memcpy(
-        row + nullByte(nullOffsets_[0]),
+        row + nullByte(nullOffsets_.front()),
         initialNulls_.data(),
         initialNulls_.size());
   }
@@ -793,8 +975,19 @@ void RowContainer::extractSerializedRows(
     auto* row = rows[i];
     size_t offset = 0;
 
-    // Copy nulls.
-    memcpy(rawBuffer + offset, row + rowColumns_[0].nullByte(), nullBytes);
+    // Pack physical bits into the existing logical serialized bitmap.
+    if (!initialNulls_.empty()) {
+      memcpy(rawBuffer, row + nullByte(nullOffsets_.front()), nullBytes);
+    } else {
+      memset(rawBuffer, 0, nullBytes);
+      int32_t logicalBit = 0;
+      for (auto physicalBit : nullOffsets_) {
+        if (physicalBit != RowColumn::kNotNullOffset) {
+          bits::setBit(
+              rawBuffer, logicalBit++, bits::isBitSet(row, physicalBit));
+        }
+      }
+    }
     offset += nullBytes;
 
     // Copy values.
@@ -857,7 +1050,17 @@ void RowContainer::storeSerializedRow(
   size_t offset = 0;
 
   const int32_t nullBytes = bits::nbytes(nullOffsets_.size());
-  memcpy(row + rowColumns_[0].nullByte(), serialized.data(), nullBytes);
+  if (!initialNulls_.empty()) {
+    memcpy(row + nullByte(nullOffsets_.front()), serialized.data(), nullBytes);
+  } else {
+    int32_t logicalBit = 0;
+    for (auto physicalBit : nullOffsets_) {
+      if (physicalBit != RowColumn::kNotNullOffset) {
+        bits::setBit(
+            row, physicalBit, bits::isBitSet(serialized.data(), logicalBit++));
+      }
+    }
+  }
   updateColumnHasNulls(row);
   offset += nullBytes;
 

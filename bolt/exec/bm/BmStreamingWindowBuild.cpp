@@ -45,14 +45,16 @@ BmStreamingWindowBuild::BmStreamingWindowBuild(
     tsan_atomic<bool>* nonReclaimableSection,
     uint64_t spillMemoryThreshold,
     bool enableJit,
-    std::shared_ptr<memory::bm::BufferManager> bufferManager)
+    std::shared_ptr<memory::bm::BufferManager> bufferManager,
+    bool useNewMemoryLayout)
     : WindowBuild(
           windowNode,
           pool,
           spillConfig,
           nonReclaimableSection,
           spillMemoryThreshold,
-          enableJit),
+          enableJit,
+          useNewMemoryLayout),
       numWindowFunctions_(windowNode->windowFunctions().size()),
       bufferManager_(std::move(bufferManager)),
       partitionSchema_(makeBmWindowPartitionSchema(

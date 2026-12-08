@@ -135,7 +135,8 @@ OrderBy::OrderBy(
         operatorCtx_->driverCtx()->queryConfig().orderBySpillMemoryThreshold(),
         operatorCtx_.get(),
         hybridSortEnabled,
-        scatteredModeEnabled);
+        scatteredModeEnabled,
+        driverCtx->queryConfig().useNewRowContainerLayout());
   }
 
   this->setRuntimeMetric(

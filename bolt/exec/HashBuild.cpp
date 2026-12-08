@@ -253,7 +253,8 @@ void HashBuild::setupTable() {
         queryConfig.enableJitRowEqVectors(),
         hybridJoin_,
         queryConfig.useMonoAlloc(),
-        simdHashTableEnabled);
+        simdHashTableEnabled,
+        queryConfig.useNewRowContainerLayout());
   } else {
     // Right semi join needs to tag build rows that were probed.
     const bool needProbedFlag = joinNode_->isRightSemiFilterJoin();
@@ -272,7 +273,8 @@ void HashBuild::setupTable() {
           queryConfig.enableJitRowEqVectors(),
           hybridJoin_,
           queryConfig.useMonoAlloc(),
-          simdHashTableEnabled);
+          simdHashTableEnabled,
+          queryConfig.useNewRowContainerLayout());
     } else {
       // Ignore null keys
       table_ = HashTable<true>::createForJoin(
@@ -287,7 +289,8 @@ void HashBuild::setupTable() {
           queryConfig.enableJitRowEqVectors(),
           hybridJoin_,
           queryConfig.useMonoAlloc(),
-          simdHashTableEnabled);
+          simdHashTableEnabled,
+          queryConfig.useNewRowContainerLayout());
     }
   }
   lookup_ = std::make_unique<HashLookup>(

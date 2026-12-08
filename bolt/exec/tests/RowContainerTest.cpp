@@ -28,6 +28,7 @@
  * --------------------------------------------------------------------------
  */
 
+#include <set>
 #include <type_traits>
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/common/process/StackTrace.h"
@@ -1046,12 +1047,10 @@ TEST_F(RowContainerTest, erase) {
   constexpr int32_t kNumRows = 100;
   auto data = makeRowContainer({SMALLINT()}, {SMALLINT()});
 
-  // The layout is expected to be smallint - 6 bytes of padding - 1 byte of bits
-  // - smallint - next pointer. The bits are a null flag for the second
-  // smallint, a probed flag and a free flag.
-  EXPECT_EQ(data->nextOffset(), 11);
-  // 2nd bit in first byte of flags.
-  EXPECT_EQ(data->probedFlagOffset(), 8 * 8 + 1);
+  // Non-nullable key, free-list padding, controls, next pointer, then the
+  // dependent's bitmap and value.
+  EXPECT_EQ(data->nextOffset(), 9);
+  EXPECT_EQ(data->probedFlagOffset(), 8 * 8);
   std::unordered_set<char*> rowSet;
   std::vector<char*> rows;
   for (int i = 0; i < kNumRows; ++i) {
@@ -1119,13 +1118,10 @@ TEST_F(RowContainerTest, rowSize) {
   constexpr int32_t kNumRows = 100;
   auto data = makeRowContainer({SMALLINT()}, {VARCHAR()}, true);
 
-  // The layout is expected to be smallint - 6 bytes of padding - 1 byte of bits
-  // - StringView - rowSize - next pointer. The bits are a null flag for the
-  // second smallint, a probed flag and a free flag.
-  EXPECT_EQ(25, data->rowSizeOffset());
-  EXPECT_EQ(29, data->nextOffset());
-  // 2nd bit in first byte of flags.
-  EXPECT_EQ(data->probedFlagOffset(), 8 * 8 + 1);
+  // Controls and next pointer precede the dependent's bitmap and StringView.
+  EXPECT_EQ(34, data->rowSizeOffset());
+  EXPECT_EQ(9, data->nextOffset());
+  EXPECT_EQ(data->probedFlagOffset(), 8 * 8);
   std::vector<char*> rows;
   for (int i = 0; i < kNumRows; ++i) {
     rows.push_back(data->newRow());
@@ -1189,10 +1185,334 @@ TEST_F(RowContainerTest, estimateRowSize) {
     rowContainer->store(decodedKey, i, row, 0);
     rowContainer->store(decodedDependent, i, row, 1);
   }
-  EXPECT_EQ(37, rowContainer->fixedRowSize());
-  EXPECT_EQ(64, rowContainer->estimateRowSize());
+  EXPECT_EQ(38, rowContainer->fixedRowSize());
+  EXPECT_EQ(65, rowContainer->estimateRowSize());
   // 2*2MB huge page size blocks + 4 * 64K small allocations.
   EXPECT_EQ(0x440000, rowContainer->stringAllocator().retainedSize());
+}
+
+TEST_F(RowContainerTest, distributedNullGroups) {
+  for (int32_t keys : {0, 1, 7, 8, 9, 16, 17}) {
+    for (int32_t payload : {0, 1, 7, 8, 9, 16, 17}) {
+      for (bool nullable : {false, true}) {
+        for (bool hasNext : {false, true}) {
+          SCOPED_TRACE(
+              fmt::format("{} {} {} {}", keys, payload, nullable, hasNext));
+          RowContainer data(
+              std::vector<TypePtr>(keys, BIGINT()),
+              nullable,
+              {},
+              std::vector<TypePtr>(payload, BIGINT()),
+              hasNext,
+              false,
+              true,
+              true,
+              false,
+              pool());
+          auto* row = data.newRow();
+          std::vector<bool> occupied(data.fixedRowSize());
+          std::set<int32_t> bitmapBytes;
+          for (int32_t i = 0; i < keys + payload; ++i) {
+            auto col = data.columnAt(i);
+            for (int32_t b = col.offset(); b < col.offset() + 8; ++b) {
+              ASSERT_FALSE(occupied[b]);
+              occupied[b] = true;
+              row[b] = 0x5a;
+            }
+            if (i >= keys || nullable) {
+              EXPECT_EQ(col.nullMask(), 1 << ((i < keys ? i : i - keys) % 8));
+              bitmapBytes.insert(col.nullByte());
+              EXPECT_FALSE(RowContainer::isNullAt(row, col));
+            } else {
+              EXPECT_EQ(col.nullMask(), 0);
+            }
+          }
+          if (hasNext) {
+            for (int32_t b = data.nextOffset();
+                 b < data.nextOffset() + sizeof(void*);
+                 ++b) {
+              ASSERT_FALSE(occupied[b]);
+              occupied[b] = true;
+              row[b] = 0x5a;
+            }
+          }
+          for (auto byte : bitmapBytes) {
+            EXPECT_FALSE(occupied[byte]);
+          }
+          EXPECT_FALSE(occupied[data.probedFlagOffset() / 8]);
+          RowContainer::normalizedKey(row) = 12345;
+          data.setAllNull(row);
+          for (int32_t b = 0; b < occupied.size(); ++b) {
+            if (occupied[b]) {
+              EXPECT_EQ(row[b], 0x5a);
+            }
+          }
+          EXPECT_EQ(RowContainer::normalizedKey(row), 12345);
+          for (const auto& col : data.columns()) {
+            EXPECT_EQ(RowContainer::isNullAt(row, col), col.nullMask() != 0);
+          }
+          data.eraseRows(folly::Range<char**>(&row, 1));
+          EXPECT_EQ(data.newRow(), row);
+          for (const auto& col : data.columns()) {
+            EXPECT_FALSE(RowContainer::isNullAt(row, col));
+          }
+          EXPECT_FALSE(bits::isBitSet(row, data.probedFlagOffset()));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(RowContainerTest, distributedNullPlacement) {
+  // Eight packed bigint keys put their bitmap at byte 32. The full bitmap
+  // requires a control byte, followed by the next pointer, before key four.
+  RowContainer keys(
+      std::vector<TypePtr>(8, BIGINT()),
+      true,
+      {},
+      {},
+      true,
+      false,
+      true,
+      false,
+      false,
+      pool());
+  EXPECT_EQ(keys.columnAt(0).nullByte(), 32);
+  EXPECT_EQ(keys.probedFlagOffset(), 33 * 8);
+  EXPECT_EQ(keys.nextOffset(), 34);
+  EXPECT_EQ(keys.columnAt(4).offset(), 42);
+
+  // Exhaustively scan legal bitmap bytes as an independent oracle for small
+  // accumulator groups. Prefer baseline padding, then distance/end/byte.
+  for (int32_t count : {1, 2, 3, 7, 8}) {
+    for (int32_t alignment : {1, 2, 8, 16}) {
+      for (int32_t width : {1, 8, 17}) {
+        std::vector<Accumulator> accumulators;
+        std::vector<int32_t> widths;
+        std::vector<int32_t> alignments;
+        for (int32_t i = 0; i < count; ++i) {
+          widths.push_back(width + i % 3);
+          alignments.push_back(i % 2 ? 1 : alignment);
+          accumulators.emplace_back(
+              true,
+              widths.back(),
+              false,
+              alignments.back(),
+              nullptr,
+              nullptr,
+              [](auto, auto) { BOLT_UNREACHABLE(); },
+              [](auto, auto) { BOLT_UNREACHABLE(); },
+              [](auto) {});
+        }
+        RowContainer data(
+            {},
+            true,
+            accumulators,
+            {},
+            false,
+            false,
+            false,
+            false,
+            false,
+            pool());
+        // No keys: the free-list pointer and control byte occupy bytes 0..8.
+        const int32_t begin = 9;
+        std::vector<int32_t> baseline;
+        int32_t end = begin;
+        for (int32_t i = 0; i < count; ++i) {
+          end = bits::roundUp(end, alignments[i]);
+          baseline.push_back(end);
+          end += widths[i];
+        }
+        auto best =
+            std::make_tuple(true, std::numeric_limits<int64_t>::max(), 0, 0);
+        std::vector<int32_t> expected;
+        for (int32_t byte = begin; byte <= end + alignment; ++byte) {
+          std::vector<int32_t> offsets;
+          int32_t cursor = begin;
+          bool legal = true;
+          for (int32_t i = 0; i < count; ++i) {
+            cursor = bits::roundUp(cursor, alignments[i]);
+            if (cursor <= byte && byte < cursor + widths[i]) {
+              cursor = bits::roundUp(cursor + 1, alignments[i]);
+              if (byte >= cursor) {
+                legal = false;
+                break;
+              }
+            }
+            offsets.push_back(cursor);
+            cursor += widths[i];
+          }
+          if (!legal || byte > cursor) {
+            continue;
+          }
+          cursor = std::max(cursor, byte + 1);
+          const bool inserted = offsets != baseline || cursor != end;
+          int64_t distance = 0;
+          for (auto offset : offsets) {
+            distance += std::abs(int64_t(byte) - offset);
+          }
+          const auto score = std::make_tuple(inserted, distance, cursor, byte);
+          if (score < best) {
+            best = score;
+            expected = offsets;
+          }
+        }
+        SCOPED_TRACE(fmt::format("{} {} {}", count, alignment, width));
+        for (int32_t i = 0; i < count; ++i) {
+          EXPECT_EQ(data.columnAt(i).offset(), expected[i]);
+          EXPECT_EQ(data.columnAt(i).nullByte(), std::get<3>(best));
+          EXPECT_EQ(data.columnAt(i).offset() % alignments[i], 0);
+        }
+        auto* row = data.newRow();
+        for (const auto& col : data.columns()) {
+          EXPECT_TRUE(RowContainer::isNullAt(row, col));
+        }
+        EXPECT_EQ(data.fixedRowSize() % alignment, 0);
+      }
+    }
+  }
+}
+
+TEST_F(RowContainerTest, mixedPayloadNullGroups) {
+  std::vector<Accumulator> accumulators;
+  for (int32_t size : {3, 17}) {
+    accumulators.emplace_back(
+        true,
+        size,
+        false,
+        8,
+        nullptr,
+        nullptr,
+        [](auto, auto) { BOLT_UNREACHABLE(); },
+        [](auto, auto) { BOLT_UNREACHABLE(); },
+        [](auto) {});
+  }
+  RowContainer data(
+      {BIGINT()},
+      true,
+      accumulators,
+      std::vector<TypePtr>(7, BIGINT()),
+      false,
+      false,
+      true,
+      true,
+      false,
+      pool());
+  RowContainer identical(
+      {BIGINT()},
+      true,
+      accumulators,
+      std::vector<TypePtr>(7, BIGINT()),
+      false,
+      false,
+      true,
+      true,
+      false,
+      pool());
+  auto* row = data.newRow();
+  for (int32_t i = 0; i < data.columns().size(); ++i) {
+    const auto col = data.columnAt(i);
+    EXPECT_EQ(col.offset(), identical.columnAt(i).offset());
+    EXPECT_EQ(col.nullByte(), identical.columnAt(i).nullByte());
+    EXPECT_EQ(col.nullMask(), identical.columnAt(i).nullMask());
+    EXPECT_EQ(RowContainer::isNullAt(row, col), i == 1 || i == 2);
+    if (i > 0) {
+      EXPECT_EQ(col.nullMask(), 1 << ((i - 1) % 8));
+      if (i <= 8) {
+        EXPECT_EQ(col.nullByte(), data.columnAt(1).nullByte());
+      } else {
+        EXPECT_NE(col.nullByte(), data.columnAt(1).nullByte());
+      }
+    }
+  }
+  uint64_t rowId = 0x123456789abcdef;
+  data.storeSingleRowId(rowId, row);
+  EXPECT_EQ(
+      RowContainer::valueAt<uint64_t>(row, data.columnAt(3).offset()), rowId);
+  // Reinitialization must reset the accumulator bits without corrupting the
+  // dependent value sharing their bitmap.
+  data.setAllNull(row);
+  data.initializeRow(row, true);
+  EXPECT_EQ(
+      RowContainer::valueAt<uint64_t>(row, data.columnAt(3).offset()), rowId);
+  for (int32_t i = 0; i < data.columns().size(); ++i) {
+    EXPECT_EQ(RowContainer::isNullAt(row, data.columnAt(i)), i == 1 || i == 2);
+  }
+}
+
+TEST_F(RowContainerTest, distributedSerializedBitmap) {
+  for (bool nullable : {false, true}) {
+    auto makeContainer = [&](bool grouped) {
+      return RowContainer(
+          std::vector<TypePtr>(9, BIGINT()),
+          nullable,
+          {},
+          std::vector<TypePtr>(9, BIGINT()),
+          true,
+          false,
+          true,
+          false,
+          false,
+          pool(),
+          RowContainer::RowContainerParam{.useNewMemoryLayout = grouped});
+    };
+    for (bool grouped : {false, true}) {
+      auto data = makeContainer(grouped);
+      auto other = makeContainer(!grouped);
+      if (!grouped) {
+        EXPECT_EQ(data.columnAt(8).offset(), 64);
+        EXPECT_EQ(data.columnAt(9).offset(), 75);
+        EXPECT_EQ(data.nextOffset(), 147);
+      }
+      auto* row = data.newRow();
+      for (int32_t i = 0; i < 18; ++i) {
+        const auto col = data.columnAt(i);
+        RowContainer::valueAt<int64_t>(row, col.offset()) = 100 + i;
+        if (col.nullMask() && i % 2) {
+          row[col.nullByte()] |= col.nullMask();
+        }
+      }
+      bits::setBit(row, data.probedFlagOffset());
+      auto serialized =
+          BaseVector::create<FlatVector<StringView>>(VARBINARY(), 1, pool());
+      data.extractSerializedRows(folly::Range<char**>(&row, 1), serialized);
+      const auto bytes = serialized->valueAt(0);
+      EXPECT_EQ(bytes.size(), 3 + 18 * 8);
+      int32_t logical = 0;
+      for (int32_t i = nullable ? 0 : 9; i < 18; ++i) {
+        EXPECT_EQ(bits::isBitSet(bytes.data(), logical++), i % 2 != 0);
+      }
+      EXPECT_TRUE(bits::isBitSet(bytes.data(), logical++));
+      EXPECT_FALSE(bits::isBitSet(bytes.data(), logical));
+      auto* restored = other.newRow();
+      other.storeSerializedRow(*serialized, 0, restored);
+      for (int i = 0; i < data.columns().size(); ++i) {
+        auto col = data.columnAt(i);
+        EXPECT_EQ(
+            RowContainer::isNullAt(row, col),
+            RowContainer::isNullAt(restored, other.columnAt(i)));
+        EXPECT_EQ(
+            RowContainer::valueAt<int64_t>(row, col.offset()),
+            RowContainer::valueAt<int64_t>(
+                restored, other.columnAt(i).offset()));
+      }
+      EXPECT_TRUE(bits::isBitSet(restored, other.probedFlagOffset()));
+      RowFormatInfo format(&data, false);
+      data.copySerializedRow(row, &format);
+      RowContainerIterator iter;
+      char* listed[2];
+      ASSERT_EQ(data.listRows(&iter, 2, listed), 2);
+      for (const auto& col : data.columns()) {
+        EXPECT_EQ(
+            RowContainer::isNullAt(row, col),
+            RowContainer::isNullAt(listed[1], col));
+        EXPECT_EQ(
+            RowContainer::valueAt<int64_t>(row, col.offset()),
+            RowContainer::valueAt<int64_t>(listed[1], col.offset()));
+      }
+    }
+  }
 }
 
 TEST_F(RowContainerTest, alignment) {
@@ -1673,7 +1993,7 @@ TEST_F(RowContainerTest, toString) {
 
   EXPECT_EQ(
       rowContainer->toString(),
-      "Keys: BIGINT(0), VARCHAR(8) Dependents: TINYINT(25), REAL(26), ARRAY<BIGINT>(30) Num rows: 0 NullOffsets start bit 192");
+      "Keys: BIGINT(0), VARCHAR(9) Dependents: TINYINT(25), REAL(27), ARRAY<BIGINT>(31) Num rows: 0 NullOffsets start bit 64");
 
   auto data = makeRowVector({
       makeFlatVector<int64_t>({1, 2, 3}),
@@ -1699,7 +2019,7 @@ TEST_F(RowContainerTest, toString) {
 
   EXPECT_EQ(
       rowContainer->toString(),
-      "Keys: BIGINT(0), VARCHAR(8) Dependents: TINYINT(25), REAL(26), ARRAY<BIGINT>(30) Num rows: 3 NullOffsets start bit 192");
+      "Keys: BIGINT(0), VARCHAR(9) Dependents: TINYINT(25), REAL(27), ARRAY<BIGINT>(31) Num rows: 3 NullOffsets start bit 64");
 
   EXPECT_EQ(
       rowContainer->toString(rows[0]),

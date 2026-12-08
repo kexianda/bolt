@@ -580,6 +580,7 @@ class HiveDataSink : public DataSink {
   const std::unique_ptr<core::PartitionFunction> bucketFunction_;
   const std::shared_ptr<dwio::common::WriterFactory> writerFactory_;
   const common::SpillConfig* const spillConfig_;
+  const bool useNewRowContainerLayout_;
   filesystems::FileOptions fileOptions_;
 
   std::vector<column_index_t> sortColumnIndices_;

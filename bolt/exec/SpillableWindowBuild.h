@@ -36,7 +36,8 @@ class SpillableWindowBuild : public WindowBuild {
       uint32_t maxBatchRows,
       uint64_t preferredOutputBatchBytes,
       uint64_t spillMemoryThreshold,
-      bool enableJit);
+      bool enableJit,
+      bool useNewMemoryLayout = true);
 
   void addInput(RowVectorPtr input) override;
 

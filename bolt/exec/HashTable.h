@@ -609,7 +609,8 @@ class HashTable : public BaseHashTable {
       const std::shared_ptr<bolt::HashStringAllocator>& stringArena,
       bool enableJitRowEqVectors,
       bool useMonotonicStringAllocation = false,
-      bool hybridMode = false);
+      bool hybridMode = false,
+      bool useNewMemoryLayout = true);
 
   HashTable(
       std::vector<std::unique_ptr<VectorHasher>>&& hashers,
@@ -624,7 +625,8 @@ class HashTable : public BaseHashTable {
       const std::shared_ptr<bolt::HashStringAllocator>& stringArena,
       bool enableJitRowEqVectors,
       bool useMonotonicStringAllocation = false,
-      bool hybridMode = false);
+      bool hybridMode = false,
+      bool useNewMemoryLayout = true);
 
   ~HashTable() override = default;
 
@@ -635,7 +637,8 @@ class HashTable : public BaseHashTable {
       const std::shared_ptr<bolt::HashStringAllocator>& stringArena,
       bool jitRowEqVectors,
       bool useMonotonicStringAllocation = false,
-      bool simdEnabled = false) {
+      bool simdEnabled = false,
+      bool useNewMemoryLayout = true) {
     auto table = std::make_unique<HashTable>(
         std::move(hashers),
         accumulators,
@@ -647,7 +650,9 @@ class HashTable : public BaseHashTable {
         pool,
         stringArena,
         jitRowEqVectors,
-        useMonotonicStringAllocation);
+        useMonotonicStringAllocation,
+        /*hybridMode=*/false,
+        useNewMemoryLayout);
     table->setSimdEnabled(simdEnabled);
     return table;
   }
@@ -663,7 +668,8 @@ class HashTable : public BaseHashTable {
       bool jitRowEqVectors,
       bool hybridMode = false,
       bool useMonoAlloc = true,
-      bool simdEnabled = false) {
+      bool simdEnabled = false,
+      bool useNewMemoryLayout = true) {
     auto table = std::make_unique<HashTable>(
         std::move(hashers),
         std::vector<Accumulator>{},
@@ -677,7 +683,8 @@ class HashTable : public BaseHashTable {
         nullptr,
         jitRowEqVectors,
         useMonoAlloc /*useMonotonicStringAllocation*/,
-        hybridMode);
+        hybridMode,
+        useNewMemoryLayout);
     table->setSimdEnabled(simdEnabled);
     return table;
   }

@@ -221,6 +221,8 @@ class RowContainer {
     // when individual rows are erased. clear() releases all string chunks
     // and reuses the resource.
     bool useMonotonicStringAllocation{false};
+    // Group field null bits near their values. False selects the legacy layout.
+    bool useNewMemoryLayout{true};
   };
 
   /// 'keyTypes' gives the type of row and use 'allocator' for bulk
@@ -352,13 +354,20 @@ class RowContainer {
   /// a row with uninitialized keys for aggregates with no-op partial
   /// aggregation.
   void setAllNull(char* FOLLY_NONNULL row) {
-    if (!nullOffsets_.empty()) {
-      memset(row + nullByte(nullOffsets_[0]), 0xff, initialNulls_.size());
-      bits::clearBit(row, freeFlagOffset_);
-      for (int32_t i = 0; i < columnHasNulls_.size(); ++i) {
-        if (columnAt(i).nullMask() != 0) {
-          columnHasNulls_[i] = true;
-        }
+    if (!initialNulls_.empty()) {
+      memset(row + nullByte(nullOffsets_.front()), 0xff, initialNulls_.size());
+    } else {
+      for (const auto& byte : nullBytes_) {
+        row[byte.offset] |= byte.fieldMask;
+      }
+      if (probedFlagOffset_) {
+        bits::setBit(row, probedFlagOffset_);
+      }
+    }
+    bits::clearBit(row, freeFlagOffset_);
+    for (int32_t i = 0; i < columnHasNulls_.size(); ++i) {
+      if (columnAt(i).nullMask() != 0) {
+        columnHasNulls_[i] = true;
       }
     }
   }
@@ -1038,6 +1047,15 @@ class RowContainer {
   int32_t variableSizeAt(const char* row, column_index_t column);
 
  private:
+  void initializeLegacyLayout(
+      const std::vector<TypePtr>& dependentTypes,
+      bool hasNext,
+      bool hasProbedFlag);
+  void initializeGroupedLayout(
+      const std::vector<TypePtr>& dependentTypes,
+      bool hasNext,
+      bool hasProbedFlag);
+
   static constexpr int32_t kNextFreeOffset = 0;
 
   static const std::vector<column_index_t> kEmptySortKeyIndexes;
@@ -1715,10 +1733,12 @@ class RowContainer {
   std::vector<TypePtr> types_;
   std::vector<TypeKind> typeKinds_;
   int32_t nextOffset_ = 0;
-  // Bit position of null bit  in the row. 0 if no null flag. Order is keys,
-  // accumulators, dependent.
+  // Physical bit positions in logical serialization order: keys,
+  // accumulators, dependents, optional probed flag, free flag. Non-nullable
+  // keys consume no serialized bit. The grouped layout marks them with
+  // RowColumn::kNotNullOffset.
   std::vector<int32_t> nullOffsets_;
-  // Position of field or accumulator. Corresponds 1:1 to 'nullOffset_'.
+  // Field and accumulator positions, excluding the trailing control bits.
   std::vector<int32_t> offsets_;
   // Position of row ID field, used in hybrid design.
   int32_t rowIdOffset_;
@@ -1749,8 +1769,15 @@ class RowContainer {
   // Extra bytes to reserve before  each added row for a normalized key. Set to
   // 0 after deciding not to use normalized keys.
   int normalizedKeySize_;
-  // Copied over the null bits of each row on initialization. Keys are
-  // not null, aggregates are null.
+  struct NullByte {
+    int32_t offset;
+    uint8_t fieldMask;
+    uint8_t initialValue;
+  };
+  // Each physical bitmap byte occurs once. Control bits start clear, keys and
+  // dependents non-null, and accumulators null.
+  std::vector<NullByte> nullBytes_;
+  // Contiguous initial bitmap for the legacy layout. Empty for grouped bitmaps.
   std::vector<uint8_t> initialNulls_;
   uint64_t numRows_ = 0;
   // Head of linked list of free rows.
@@ -2112,10 +2139,7 @@ struct RowFormatInfo {
     }
     if (rowSizeOffset) {
       // do not include row size when spill
-      // row container memory layout:
-      // <keys>, <nulls>, <flag>, <accumulators>, <dependents>, <rowSize>,
-      // <next>, <alignment>. so we only spill data before <rowSize> to reduce
-      // spill size
+      // Both layouts store all fields and bitmaps before the row size.
       fixRowSize = rowSizeOffset;
     }
   }

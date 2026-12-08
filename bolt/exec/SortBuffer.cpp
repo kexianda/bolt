@@ -51,7 +51,8 @@ SortBuffer::SortBuffer(
     uint64_t spillMemoryThreshold,
     OperatorCtx* operatorCtx,
     bool hybridSortEnabled,
-    bool scatteredModeEnabled)
+    bool scatteredModeEnabled,
+    bool useNewMemoryLayout)
     : input_(input),
       sortCompareFlags_(sortCompareFlags),
       pool_(pool),
@@ -124,7 +125,8 @@ SortBuffer::SortBuffer(
         true /*useListRowIndex*/,
         pool_,
         RowContainer::RowContainerParam{
-            .useMonotonicStringAllocation = useMonoAlloc});
+            .useMonotonicStringAllocation = useMonoAlloc,
+            .useNewMemoryLayout = useNewMemoryLayout});
     hybridData_ = std::make_unique<HybridContainer>(
         sortedColumnTypes, nonSortedColumnTypes, data_.get());
     // Set allContainer
@@ -143,7 +145,8 @@ SortBuffer::SortBuffer(
         true /*useListRowIndex*/,
         pool_,
         RowContainer::RowContainerParam{
-            .useMonotonicStringAllocation = useMonoAlloc});
+            .useMonotonicStringAllocation = useMonoAlloc,
+            .useNewMemoryLayout = useNewMemoryLayout});
   }
   spillerStoreType_ =
       ROW(std::move(sortedSpillColumnNames), std::move(sortedSpillColumnTypes));

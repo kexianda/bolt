@@ -181,6 +181,8 @@ offset      0   8  16  24  32  33  41  49  57
 `BmRowLayout` 是另一套布局实现。如果后续将该设计扩展到 BmRowContainer，
 还需修改其 null 初始化和 block schema 中的连续 bitmap 描述；本设计不默认同时改造该实现。
 
+## 性能优先，不要过度防御性编程
+
 ## 验证计划
 
 ### 正确性
@@ -205,3 +207,20 @@ offset      0   8  16  24  32  33  41  49  57
 
 同时观察读取局部性收益和分散初始化带来的写入成本；
 不得仅凭 byte distance 下降判断整体性能改善。
+
+#### 增加一个 Agg Benchmark
+- 测试大宽表的Aggregation
+
+ ```sql
+  SELECT sum(f1), sum(f2), ..., sum(f1000), avg(f1001), avg(f1002),..., avg(f2000)
+  FROM tmp
+  GROUP BY k1, k2, k3, k4
+ ```
+ 原始数据生成5个G左右（不计时间）， 聚合率为：100条数据聚合为10条。
+ 对比之前memory layout 和新的memory layout 性能差别
+
+
+
+
+| TupleDataLayout |
+| TupleDataCollection |

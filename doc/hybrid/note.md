@@ -88,3 +88,21 @@ prepareForGroupProbe 过程 lookup_ 的数据变化
 groupProbe  lookup_ 的数据变化
 
 agg-function->addRawInput 过程， RowContainer里的数据memory layout情况
+
+
+
+
+##
+一条 Partial → Shuffle → Final 的实际路径
+
+1. Partial 在 RowContainer 里计算。
+
+2. Partial 输出时，key 按列提取，完整 group row 按行打包。
+ prepareOutput()
+ extractGroupsInRowFormat() 填充这些 key 列，
+ 再调用 convertRowsFromContainerRows()
+
+ shuffle
+
+3. Shuffle 按分区搬运行字节。 在 BoltShuffleWriter::splitCompositeVector() 这条路径上，到达 writer 的首列是 PID，writer 据此确定每行的 partition。ShuffleRowToRowConverter 将可能分段的行 buffer 复制成连续内存，再把行地址归入各分区。Spark planner 对部分投影形状有专门处理，例如 AVG 的中间类型是 ROW 时，可以跳过 shuffle 前拆列、shuffle 后再组装的投影。BoltShuffleWriter.cpp (bolt/shuffle/sparksql/BoltShuffleWriter.cpp:2421) · ShuffleColumnarToRowConverter.cpp (bolt/shuffle/sparksql/ShuffleColumnarToRowConverter.cpp:189) · LocalPlanner.cpp (bolt/exec/LocalPlanner.cpp:782)
+4. Final 收到 Composite 后，先还原成列，再合并

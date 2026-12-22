@@ -16,12 +16,19 @@
 
 #include <fmt/format.h>
 
+#include "bolt/common/base/SparkCompatibility.h"
 #include "bolt/common/file/FileSystems.h"
+#include "bolt/common/memory/sparksql/tests/MemoryTestUtils.h"
 #include "bolt/exec/PlanNodeStats.h"
 #include "bolt/exec/tests/utils/AssertQueryBuilder.h"
 #include "bolt/exec/tests/utils/OperatorTestBase.h"
 #include "bolt/exec/tests/utils/PlanBuilder.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
+#include "bolt/functions/sparksql/aggregates/Register.h"
+#include "bolt/functions/sparksql/registration/Register.h"
+#include "bolt/shuffle/sparksql/ShuffleReaderNode.h"
+#include "bolt/shuffle/sparksql/ShuffleWriterNode.h"
+#include "bolt/shuffle/sparksql/tests/LocalFileReaderStreamIterator.h"
 
 namespace bytedance::bolt::exec::test {
 namespace {
@@ -151,6 +158,204 @@ TEST_F(AggBasic, avgNormalizedKey) {
     }
   }
   EXPECT_EQ(numAggregations, 2);
+}
+
+TEST_F(AggBasic, partialToFinalWithCompositeRowShuffle) {
+  if constexpr (!kSparkCompatible) {
+    GTEST_SKIP() << "Shuffle is available only in Spark builds";
+  } else {
+    namespace spark = shuffle::sparksql;
+    functions::aggregate::sparksql::registerAggregateFunctions("spark_");
+    functions::sparksql::registerFunctions("spark_");
+    Operator::registerOperator(
+        std::make_unique<spark::SparkShuffleWriterTranslator>());
+    Operator::registerOperator(
+        std::make_unique<spark::SparkShuffleReaderTranslator>());
+
+    const auto avgState = ROW({DOUBLE(), BIGINT()});
+    const auto mapType = MAP(VARCHAR(), BIGINT());
+    const std::vector<std::string> names = {"avg_age", "map_count", "max_str"};
+    const std::vector<std::string> functions = {"spark_avg", "count", "max"};
+    const std::vector<std::string> inputNames = {
+        "age", "map_value", "str_value"};
+    const std::vector<TypePtr> rawTypes = {BIGINT(), mapType, VARCHAR()};
+    const std::vector<TypePtr> stateTypes = {avgState, BIGINT(), VARCHAR()};
+    const std::vector<TypePtr> resultTypes = {DOUBLE(), BIGINT(), VARCHAR()};
+    const auto makeAggregates = [&](bool partial) {
+      std::vector<core::AggregationNode::Aggregate> aggregates;
+      for (auto i = 0; i < names.size(); ++i) {
+        aggregates.push_back(
+            {std::make_shared<core::CallTypedExpr>(
+                 partial ? stateTypes[i] : resultTypes[i],
+                 std::vector<core::TypedExprPtr>{
+                     std::make_shared<core::FieldAccessTypedExpr>(
+                         partial ? rawTypes[i] : stateTypes[i],
+                         partial ? inputNames[i] : names[i])},
+                 functions[i]),
+             {rawTypes[i]},
+             nullptr,
+             {},
+             {}});
+      }
+      return aggregates;
+    };
+    const std::unordered_map<std::string, std::string> configs = {
+        {core::QueryConfig::kHashAggregationCompositeOutputEnabled, "true"},
+        // Enable Composite output for three accumulators and one grouping key.
+        {core::QueryConfig::kHashAggregationCompositeOutputAccumulatorRatio,
+         "3"}};
+    const auto tempDirectory = TempDirectoryPath::create();
+    spark::ShuffleWriterOptions options;
+    options.partitioning = spark::Partitioning::kHash;
+    options.forceShuffleWriterType =
+        static_cast<int32_t>(spark::ShuffleWriterType::RowBased);
+    constexpr int32_t kNumPartitions = 2;
+    options.partitionWriterOptions.numPartitions = kNumPartitions;
+    options.partitionWriterOptions.configuredDirs = {tempDirectory->path};
+    options.partitionWriterOptions.numSubDirs = 1;
+    const auto memoryManager =
+        memory::sparksql::test::TestMemoryManagerHolder::create(64LL << 20);
+    options.taskAttemptId = memoryManager->taskAttemptId();
+    std::vector<std::vector<spark::test::SegmentInfo>> partitions(
+        kNumPartitions);
+
+    constexpr int32_t kNumBatches = 2;
+    constexpr vector_size_t kRowsPerBatch = 32;
+    // Two independent partials must merge the same groups in the final stage.
+    for (int batch = 0; batch < kNumBatches; ++batch) {
+      const auto mapValues = makeMapVector<std::string, int64_t>(
+          kRowsPerBatch,
+          [](auto) { return 1; },
+          [](auto) { return "key"; },
+          [batch](auto row) { return batch * kRowsPerBatch + row + 1; });
+      // One null map per group, in different partials.
+      mapValues->setNull(batch == 0 ? 1 : 2, true);
+      const auto input = makeRowVector(
+          {"id", "age", "map_value", "str_value"},
+          {makeFlatVector<int64_t>(
+               kRowsPerBatch, [](auto row) { return row % 2 + 1; }),
+           makeFlatVector<int64_t>(
+               kRowsPerBatch,
+               [batch](auto row) {
+                 return 10 * (batch * kRowsPerBatch + row + 1);
+               }),
+           mapValues,
+           makeFlatVector<std::string>(kRowsPerBatch, [batch](auto row) {
+             return fmt::format(
+                 "loooooooooog_string_value_{:02}",
+                 batch * kRowsPerBatch + row + 1);
+           })});
+      const auto values = std::make_shared<core::ValuesNode>(
+          "values", std::vector<RowVectorPtr>{input}, false);
+      const auto partial = std::make_shared<core::AggregationNode>(
+          "partial",
+          core::AggregationNode::Step::kPartial,
+          std::vector<core::FieldAccessTypedExprPtr>{
+              std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "id")},
+          std::vector<core::FieldAccessTypedExprPtr>{},
+          names,
+          makeAggregates(true),
+          false,
+          values);
+      // Spark computes a hash routing column before the shuffle writer.
+      const auto project =
+          PlanBuilder(partial, std::make_shared<core::PlanNodeIdGenerator>())
+              .project(
+                  {"spark_hash(id) AS pid",
+                   "id",
+                   "avg_age",
+                   "map_count",
+                   "max_str"})
+              .planNode();
+      options.partitionWriterOptions.dataFile =
+          fmt::format("{}/shuffle_{}.bin", tempDirectory->path, batch);
+      spark::ShuffleWriterMetrics metrics;
+      int32_t reports = 0;
+      const auto writer = std::make_shared<spark::SparkShuffleWriterNode>(
+          "writer",
+          options,
+          [&](const spark::ShuffleWriterMetrics& result) {
+            metrics = result;
+            ++reports;
+          },
+          project);
+      CursorParameters params;
+      params.planNode = writer;
+      params.serialExecution = true;
+      params.queryCtx = core::QueryCtx::create(
+          nullptr,
+          core::QueryConfig(configs),
+          {},
+          nullptr,
+          memoryManager->rootPool());
+      auto cursor = TaskCursor::create(params);
+      // The writer is a sink; completing the task flushes the shuffle files.
+      EXPECT_FALSE(cursor->moveNext());
+      ASSERT_EQ(reports, 1);
+      const auto stats = toPlanStats(cursor->task()->taskStats());
+      EXPECT_EQ(stats.at(values->id()).outputRows, kRowsPerBatch);
+      EXPECT_EQ(stats.at(partial->id()).inputRows, kRowsPerBatch);
+      EXPECT_EQ(stats.at(partial->id()).outputRows, 2);
+      EXPECT_EQ(
+          stats.at(partial->id())
+              .customStats.at("aggregationOutputCompositeVector")
+              .sum,
+          1);
+      EXPECT_EQ(stats.at(project->id()).outputRows, 2);
+      EXPECT_EQ(stats.at(writer->id()).inputRows, 2);
+      ASSERT_EQ(metrics.partitionLengths.size(), kNumPartitions);
+      int64_t offset = 0;
+      for (int partition = 0; partition < kNumPartitions; ++partition) {
+        ASSERT_GT(metrics.partitionLengths[partition], 0);
+        partitions[partition].push_back(
+            {options.partitionWriterOptions.dataFile,
+             offset,
+             metrics.partitionLengths[partition]});
+        offset += metrics.partitionLengths[partition];
+      }
+    }
+
+    spark::ShuffleReaderOptions readerOptions;
+    readerOptions.numPartitions = kNumPartitions;
+    readerOptions.partitionShortName = "hash";
+    readerOptions.forceShuffleWriterType = options.forceShuffleWriterType;
+    const auto intermediateType =
+        ROW({"id", "avg_age", "map_count", "max_str"},
+            {BIGINT(), avgState, BIGINT(), VARCHAR()});
+    // Each reducer merges its partition from both independent map tasks.
+    for (int partition = 0; partition < kNumPartitions; ++partition) {
+      SCOPED_TRACE(partition);
+      auto streams =
+          std::make_shared<spark::test::LocalFileReaderStreamIterator>(
+              partitions[partition]);
+      const auto reader = std::make_shared<spark::SparkShuffleReaderNode>(
+          "reader", intermediateType, readerOptions, streams);
+      const auto final = std::make_shared<core::AggregationNode>(
+          "final",
+          core::AggregationNode::Step::kFinal,
+          std::vector<core::FieldAccessTypedExprPtr>{
+              std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "id")},
+          std::vector<core::FieldAccessTypedExprPtr>{},
+          names,
+          makeAggregates(false),
+          false,
+          reader);
+      // Spark hash(bigint(1)) is odd and hash(bigint(2)) is even.
+      const int64_t id = partition == 0 ? 2 : 1;
+      const auto expected = makeRowVector({
+          makeFlatVector<int64_t>({id}),
+          makeFlatVector<double>({id == 1 ? 320.0 : 330.0}),
+          makeFlatVector<int64_t>({31}),
+          makeFlatVector<std::string>({fmt::format(
+              "loooooooooog_string_value_{:02}", id == 1 ? 63 : 64)}),
+      });
+      const auto task = AssertQueryBuilder(final)
+                            .maxDrivers(1)
+                            .configs(configs)
+                            .assertResults(expected);
+      EXPECT_EQ(toPlanStats(task->taskStats()).at(reader->id()).outputRows, 2);
+    }
+  }
 }
 
 TEST_F(AggBasic, sum) {
@@ -367,6 +572,119 @@ TEST_F(AggBasic, partialToFinalWithSpill) {
   const auto& partialStats = planStats.at(partial->id());
   EXPECT_GT(partialStats.spilledRows, 0);
   EXPECT_GT(partialStats.spilledBytes, 0);
+  OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+}
+
+TEST_F(AggBasic, partialToFinalWithSpill2) {
+  constexpr int32_t kNumBatches = 8;
+  constexpr vector_size_t kRowsPerBatch = 16;
+  constexpr vector_size_t kNumGroups = 8;
+  constexpr vector_size_t kOutputBatchRows = 2;
+
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(kNumBatches);
+  for (int32_t batch = 0; batch < kNumBatches; ++batch) {
+    auto input = makeRowVector(
+        {"id", "name", "age"},
+        {makeFlatVector<int64_t>(
+             kRowsPerBatch, [](auto row) { return row % 4; }),
+         makeFlatVector<std::string>(
+             kRowsPerBatch,
+             [](auto row) {
+               return row % 8 < 4 ? "primary_group_name"
+                                  : "secondary_group_name";
+             }),
+         makeFlatVector<int64_t>(kRowsPerBatch, [batch](auto row) {
+           return 10 + batch * kRowsPerBatch + row;
+         })});
+    // Vary non-null counts across spill runs to exercise avg state merging.
+    input->childAt(2)->setNull(batch % kRowsPerBatch, true);
+    batches.push_back(std::move(input));
+  }
+  createDuckDbTable(batches);
+
+  const auto values =
+      std::make_shared<core::ValuesNode>("values", batches, false);
+  const std::vector<core::FieldAccessTypedExprPtr> groupingKeys = {
+      std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "id"),
+      std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "name")};
+  const TypePtr avgStateType = ROW({DOUBLE(), BIGINT()});
+  const auto makeAggregates = [&](bool partial) {
+    return std::vector<core::AggregationNode::Aggregate>{
+        {std::make_shared<core::CallTypedExpr>(
+             BIGINT(),
+             std::vector<core::TypedExprPtr>{
+                 std::make_shared<core::FieldAccessTypedExpr>(
+                     BIGINT(), partial ? "age" : "sum_age")},
+             "sum"),
+         {BIGINT()},
+         nullptr,
+         {},
+         {}},
+        {std::make_shared<core::CallTypedExpr>(
+             partial ? avgStateType : DOUBLE(),
+             std::vector<core::TypedExprPtr>{
+                 std::make_shared<core::FieldAccessTypedExpr>(
+                     partial ? BIGINT() : avgStateType,
+                     partial ? "age" : "avg_age")},
+             "avg"),
+         {BIGINT()},
+         nullptr,
+         {},
+         {}}};
+  };
+  const auto partial = std::make_shared<core::AggregationNode>(
+      "partial",
+      core::AggregationNode::Step::kPartial,
+      groupingKeys,
+      std::vector<core::FieldAccessTypedExprPtr>{},
+      std::vector<std::string>{"sum_age", "avg_age"},
+      makeAggregates(true),
+      false,
+      values);
+  const auto final = std::make_shared<core::AggregationNode>(
+      "final",
+      core::AggregationNode::Step::kFinal,
+      groupingKeys,
+      std::vector<core::FieldAccessTypedExprPtr>{},
+      std::vector<std::string>{"sum_age", "avg_age"},
+      makeAggregates(false),
+      false,
+      partial);
+
+  const auto spillDirectory = TempDirectoryPath::create();
+  auto task =
+      AssertQueryBuilder(final, duckDbQueryRunner_)
+          .maxDrivers(1)
+          .spillDirectory(spillDirectory->path)
+          .config(core::QueryConfig::kSpillEnabled, true)
+          .config(core::QueryConfig::kAggregationSpillEnabled, true)
+          .config(core::QueryConfig::kTestingSpillPct, "100")
+          .config(core::QueryConfig::kPreferPartialAggregationSpill, true)
+          // Produce multiple partial output batches so final spills during
+          // input processing and continues accepting input after spilling.
+          .config(core::QueryConfig::kPreferredOutputBatchRows, "2")
+          .config(core::QueryConfig::kMaxOutputBatchRows, "2")
+          .assertResults(
+              "SELECT id, name, sum(age), avg(age) "
+              "FROM tmp GROUP BY id, name");
+
+  const auto planStats = toPlanStats(task->taskStats());
+  const auto& partialStats = planStats.at(partial->id());
+  const auto& finalStats = planStats.at(final->id());
+  EXPECT_EQ(partialStats.inputVectors, kNumBatches);
+  EXPECT_EQ(partialStats.inputRows, kNumBatches * kRowsPerBatch);
+  EXPECT_EQ(partialStats.outputRows, kNumGroups);
+  EXPECT_EQ(finalStats.inputRows, kNumGroups);
+  EXPECT_EQ(finalStats.inputVectors, kNumGroups / kOutputBatchRows);
+  EXPECT_EQ(finalStats.outputRows, kNumGroups);
+  for (const auto& id : {partial->id(), final->id()}) {
+    SCOPED_TRACE(id);
+    const auto& stats = planStats.at(id);
+    EXPECT_GT(stats.spilledRows, 0);
+    EXPECT_GT(stats.spilledBytes, 0);
+    EXPECT_GT(stats.customStats.at("spillRuns").sum, 1);
+  }
   OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
 }
 

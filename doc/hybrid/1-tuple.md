@@ -2,23 +2,22 @@ bolt::Tuple: 新的行数据结构
 
 动机：
 Sort/Agg/Join/Windows等算子，逻辑上就是基于行的，按行计算是更cache-friendly
-- 计算的时候，更加 Cache-friendly，避免value/null flag的远离。
-- 增加view支持，避免不必要的复制：比如parital agg -> partitioning(project)时的复制可以避免，降低peak memory.
-- 避免算子之间的行列转换，避免partitioning/shuffle的序列化
 - 当前RowContainer实现里有如下问题：
   - 不方便支持免序列化的spill和partitioning
   - memory layout对计算不是cache-friendly
   - 使用了 HashStringAllocator，但是HashStringAllocator性能不好
 
-## Tuple Memory Layout Design
+- 计算的时候，更加 Cache-friendly，避免value/null flag的远离。
+- 比如parital agg -> partitioning(project)时的复制可以避免，降低peak memory.
+- 避免算子之间的行列转换，避免partitioning/shuffle的序列化
 
-新设计将 null bits 分散到字段附近：
-- keys 和 payload 的 null bits 分开
-- keys 或 payload（accumulators / dependent columns）都按最多 8 个字段分组。每组使用一个 byte 存放 null bits。
-- 如果分组内有alignment padding，把null bits byte放到alignment padding内。
-  没有可用 padding 时，插入一个 null byte，使它到组内所有字段的 byte distance 之和最小。
-- Tuple 的free flag 和可选 probed bit 位于 keys 的最后一个bitmap 的后面，如果byte够用，复用，不够增加一个byte。
-- 把[next same-key row]放到 keys 的最后一个bitmap 的后面。
+- 适配现在 Buffer Manager的实现，避免现在bolt中低效的Spill
+- partitioning 和 shuffle 避免低效的序列化
+
+## Tuple Memory Layout Design
+要点：
+- null bits 与value尽量近，或者编码进Accumulator
+- keys 和 payload 物理上可以分离，也可以物理上连接在一起。可以根据算子来选择。
 
 Memory Layout:
 ```text
@@ -28,7 +27,13 @@ Memory Layout:
 [alignment padding]
 ```
 
-keys 和 payload 物理上可以分离，也可以物理上连接在一起。可以根据算子来选择。
+新设计将 null bits 分散到字段附近的算法：
+- keys 或 payload（accumulators / dependent columns）都按最多 8 个字段分组。每组使用一个 byte 存放 null bits。
+- 如果分组内有alignment padding，把null bits byte放到alignment padding内。
+  没有可用 padding 时，插入一个 null byte，使它到组内所有字段的 byte distance 之和最小。
+- Tuple 的free flag 和可选 probed bit 位于 keys 的最后一个bitmap 的后面，如果byte够用，复用，不够增加一个byte。
+- 把[next same-key row]放到 keys 的最后一个bitmap 的后面。
+
 
 ### 分组与 null bit 映射
 
@@ -149,9 +154,14 @@ Tuple 内存的pin/unpin/free 交给算子里管理结构去负责。
 
 
 ## Tuple’s allocator
-MonotonicAllocatorWrapper 用来快速分配小的String buffer。
-MonotonicAllocatorWrapper 底层使用 BufferManager 来分配 heap blocks。
 
+- 用 buffer manager分配内存块(block)。
+  - 不可变 grouping keys 适合单调分配， MonotonicAllocatorWrapper 用来快速分配小的String buffer
+  - 大字符串单独分配策略 ( >= 256K)
+  - 频繁更新扩容的 accumulator 还需要评估旧 buffer 的回收成本。
+- Partial Agg输出时的逐批移交，通过cursor记录位置，cursor之前 row block 和 heap block 删除handle减少计数，及时淘汰不用的内存
+
+- ，block作为arena， MonotonicAllocatorWrapper 用来快速分配小的String buffer。
 
 ## 类的设计和 API
 
@@ -161,33 +171,119 @@ MonotonicAllocatorWrapper 底层使用 BufferManager 来分配 heap blocks。
 
 | 层次 | 语义 |
 |---|---|
-| `TupleMetadata` | types/aggregate/layout descriptor |
+| `TupleLayout` | layout descriptor |
+| `TupleMetadata` | types/aggregate/ layout |
+| `TupleSegment` | 管理 row blocks / heap blocks的生命周期 |
 | `TupleChunk` | 逻辑扫描批次，类似arrow batch概念，一个bolt::RowVector对应一个TupleChunk |
 | `TupleChunkPart` | chunk 内一段 rows 到 row / heap block 的映射 |
 
-###
-Tuple 和 Vector 一样，是 RowVector的底层数据结构，用户接口还是 RowVector
+在 keys 和 payload 分开的场景， keys row 和 payload row 用不同 TupleSegment来管理即可。
 
-增加一个VectorView接口
-```cpp
-// 增加一个 encoding: VectorEncoding::Simple::TUPLE_VIEW;
-//
-class TupleViewVector : public BaseVector {
+`TupleDataSegment` 是 **一段连续写入的行数据的元数据容器**：它把物理存储（row/heap block）和逻辑访问单元（`TupleDataChunk` / `TupleDataChunkPart`）组织在一起，同时负责这一段数据的 pin 状态和生命周期。
 
-  virtual bool isNullAt(vector_size_t idx) const;
-  const TypePtr& type() const ;
-  TypeKind typeKind() const ;
-  vector_size_t size() const ;
-  virtual uint64_t hashValueAt(vector_size_t index) const;
 
-  template <typename T>
-  T valueAt(vector_size_t idx) const {
-    return reinterpret_cast<const T*>(begin_)[offset_ + idx * step_];
-  }
+```c++
+class TupleLayout {
+  std::vector<uint32_t> keyOffs;
+  std::vector<uint32_t> keyNullsOffs;
+  std::vector<uint32_t> payloadOffs;
+  std::vector<uint32_t> payloadNullOffs;
 
-private:
-  void*  begin_;
-  vector_size_t offset_;
-  vector_size_t step_; // Tuple 里的固定行宽度
+  uint32_t probedFlagOff;
+  uint32_t rowSizeOff;
+  uint32_t nextOff;
+};
+
+class TupleMetadata {
+  // Shuffle 时 需要序列化
+  TupleLayout layout;
+
+  std::vector<TypePtr> types;
+  size_t alignment;
 }
+
+// row block 与 heap block 的mapping关系
+class  TupleChunkPart {
+  uint32_t rowBlockIdx;
+  uint32_t rowBlockOffset;
+  uint32_t heapBlockIdx;
+  uint32_t heapBlockOffset;
+  void* oldBasePtr;
+  void* newBasePtr; // unswizzling 完成之后，newBasePtr赋值给oldBasePtr，newBasePtr设置为空
+
+  uint32_t count; // tuple count
+};
+
+class TupleChunk {
+  struct IdxRange {
+    uint32_t begin;
+    uint32_t end;
+  };
+
+  IdxRange  tuplePartIds;
+  IdxRange  rowBlockIds;
+  IdxRange  heapBlockIds;
+};
+
+class TupleSegment {
+  // buffer manager
+	const TupleMetadata &meta;
+	vector<TupleDataChunk> chunks;
+	vector<TupleDataChunkPart> chunkParts;
+  std::vector<BufferHandle> rowBlockHandles_;
+  std::vector<BufferHandle> heapBlockHandles_;
+};
 ```
+
+
+## 序列化
+Spill实现由 算子和Buffer Manager实现。这里考虑 paritioning/Shuffle场景：
+
+
+```cpp
+strut TuplesFileFooter {
+  uint32 rowBlockCount;
+  uint32* rowBlockOffsets;
+  uint32 heapBlockCount;
+  uint32* heapBlockOffsets;
+  TupleLayout layout;   //
+  TupleChunkPart parts;
+  size_t footerOffset;
+};
+
+struct TuplesFile  {
+  std::string filePath;
+  std::vector<char*> buffers;
+  TupleFileFooter footer;
+};
+```
+
+Shuffle Writer写入时：
+- 先写入block，TupleFileFooter里记录block id和文件offset
+- block上全部写入之后，写入footer
+- 文件最后面8个字节写入footerOffset
+
+Shuffle Reader读出时：
+- 先读从文件最后读出 footerOffset，
+- 然后构建 TuplesFileFooter
+- 在依次读出 blocks
+
+### HashFunctionEvaluator 支持
+
+shuffle partition的时候，需要计算hash。
+struct HashFunctionEvaluator 支持 Tuple的数据结构
+
+
+## 实现步骤：
+
+- [] 1. 第一步先实现 Tuple 相关的核心类
+  - TupleMetadata/TupleLayout
+  - TupleSegment / TupleChunk / TupleChunkPart
+  - TuplesFileFooter/TuplesFile
+
+  先不要改算子，先用一个 UT 验收: RowVecotor <bigint, bigint, bigint, bigint, StringView, StringView, StringView, StringView, double, double, double, double>
+  多个batch(RowVecotor) 转为 Tuple 格式，然后把 TupleSegment 写到 TuplesFile
+
+- [] // TODO
+
+

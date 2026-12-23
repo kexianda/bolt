@@ -99,10 +99,12 @@ PinnedTuplePart::PinnedTuplePart(
 TupleSegment::TupleSegment(
     std::shared_ptr<BufferManager> manager,
     std::shared_ptr<const TupleMetadata> metadata,
-    TupleBlockSizes sizes)
+    TupleBlockSizes sizes,
+    TupleWriteMode mode)
     : manager_(std::move(manager)),
       metadata_(std::move(metadata)),
-      sizes_(sizes) {
+      sizes_(sizes),
+      mode_(mode) {
   BOLT_CHECK_NOT_NULL(manager_);
   BOLT_CHECK_NOT_NULL(metadata_);
   BOLT_USER_CHECK_GT(sizes_.row, 0);
@@ -151,22 +153,6 @@ void TupleSegment::append(
     BOLT_USER_CHECK_NOT_NULL(input.childAt(c), "Missing tuple column {}", c);
     decoded[c].decode(*input.childAt(c), rows);
   }
-  std::vector<uint32_t> heapSizes(
-      layout.rowHeapSizeOffset ? indices.size() : 0, 0);
-  for (auto c : layout.variableColumns) {
-    const auto& column = decoded[c];
-    for (size_t i = 0; i < indices.size(); ++i) {
-      if (!column.isNullAt(indices[i])) {
-        const auto value = column.valueAt<StringView>(indices[i]);
-        if (!value.isInline()) {
-          BOLT_USER_CHECK_LE(
-              value.size(), UINT32_MAX - heapSizes[i], "Tuple heap overflow");
-          heapSizes[i] += value.size();
-        }
-      }
-    }
-  }
-
   // An unpublished append may have written past the old tails. Only the
   // committed prefixes are visible, so rolling back needs no data copies.
   auto save = [](const std::vector<Block>& v) {
@@ -186,6 +172,40 @@ void TupleSegment::append(
     restore(heapBlocks_, oldHeap);
     parts_.resize(firstPart);
   });
+
+  if (!indices.empty()) {
+    if (mode_ == TupleWriteMode::kRow) {
+      appendRows(decoded, indices);
+    } else {
+      appendColumns(decoded, indices);
+    }
+  }
+  chunks_.push_back(
+      {uint32_t(firstPart),
+       uint32_t(parts_.size() - firstPart),
+       vector_size_t(indices.size())});
+  rollback.dismiss();
+}
+
+void TupleSegment::appendColumns(
+    const std::vector<DecodedVector>& decoded,
+    std::span<const vector_size_t> indices) {
+  const auto& layout = metadata_->layout;
+  std::vector<uint32_t> heapSizes(
+      layout.rowHeapSizeOffset ? indices.size() : 0, 0);
+  for (auto c : layout.variableColumns) {
+    const auto& column = decoded[c];
+    for (size_t i = 0; i < indices.size(); ++i) {
+      if (!column.isNullAt(indices[i])) {
+        const auto value = column.valueAt<StringView>(indices[i]);
+        if (!value.isInline()) {
+          BOLT_USER_CHECK_LE(
+              value.size(), UINT32_MAX - heapSizes[i], "Tuple heap overflow");
+          heapSizes[i] += value.size();
+        }
+      }
+    }
+  }
 
   const auto stride = layout.rowStride;
   std::vector<char*> cursors;
@@ -255,7 +275,7 @@ void TupleSegment::append(
           scatter,
           metadata_->type->childAt(c)->kind(),
           decoded[c],
-          std::span(indices).subspan(first, part.count),
+          indices.subspan(first, part.count),
           layout.columns[c],
           data,
           stride,
@@ -273,11 +293,6 @@ void TupleSegment::append(
     BOLT_CHECK_LT(parts_.size(), UINT32_MAX);
     parts_.push_back(part);
   }
-  chunks_.push_back(
-      {uint32_t(firstPart),
-       uint32_t(parts_.size() - firstPart),
-       vector_size_t(indices.size())});
-  rollback.dismiss();
 }
 
 PinnedTuplePart TupleSegment::pinPart(uint32_t index) {

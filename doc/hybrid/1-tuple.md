@@ -158,8 +158,8 @@ bolt::tuple::TupleChunkPart 对应duckdb::TupleDataChunkPart
 
 ### 设计决策
 
-采用 类似 DuckDB TupleData 的分配方式。**写入前按行计算 heap 大小，按完整行切分
-TupleChunkPart，最后按列写入。** 每个 part 对应一个 row block 中的一段连续行，
+两种写入路径均按完整行切分 TupleChunkPart。默认路径 B 先计算每行 heap 大小，再按列写入。
+路径 A 在逐行编码后得到实际大小。每个 part 对应一个 row block 中的一段连续行，
 以及至多一个 heap block 中的一段连续数据。一个 chunk 可以包含多个 part。
 
 不采用bmRowContainer的实现，因为该实现里需要为每个非内联指针查找所属区间。设 H 为该 chunk 中基址发生变化的 heap block 数，
@@ -176,14 +176,26 @@ TupleChunkPart，最后按列写入。** 每个 part 对应一个 row block 中�
 
 ### 批量写入
 
-#### option A:
-bolt的设计是：
-列到行的转换过程，按行转换，变长部分先编码到临时 Buffer，复制到heap block里。
-- 临时buffer为 256K，每行都复用它，超过了就 扩大2倍空间。代价复制一遍变长字段，和duckdb不同，不需要扫描计算一遍长度。
-  调用 底层 memorypool的 allocate/reallocate分配临时buffer。
-- 列到行转换，实现jit函数来消除 type dispatching
+#### Option A 按行写入
 
-#### option B:
+构造 `TupleSegment(manager, metadata, sizes, TupleWriteMode::kRow)` 选择
+[按行写入](../../bolt/tuple/TupleRowWriter.cpp)。每行先写入固定区，外部字符串依次写入
+Segment 复用的临时缓冲区，无需单独扫描长度。首次遇到外部数据时通过 MemoryPool
+分配至少 256 KiB，容量不足时按两倍递增到能容纳所需数据，再调用 `reallocate`。
+行内指针槽暂存缓冲区内的偏移，扩容移动地址不会影响之前的字段。
+
+整行编码完成后，按实际长度选择 heap block，空间不足就换块并按需切分 part。
+将临时缓冲区的有效字节一次复制到最终切片，恢复行内指针。每个外部值经历两次复制，
+扩容还可能搬迁已有数据。缓冲区保留峰值容量直到 Segment 析构。下文的 1536 KiB
+示例中，A 的临时区增长到 2 MiB，最终 heap 仍只需要 1536 KiB。
+
+启用 JIT 时，首次非空 append 通过 ThrustJITv2 按列类型和字段偏移编译并缓存写行函数。
+无 NULL、索引映射为恒等的普通定长列直接加载和存储，布尔、字符串及其他编码调用
+编译时选定的类型函数。关闭 JIT 时使用按列预绑定的函数。
+
+#### Option B 按列写入
+
+构造时省略写入模式或指定 `TupleWriteMode::kColumn` 选择[按列写入](../../bolt/tuple/TupleSegment.cpp)。
 沿用 DuckDB 的 [ComputeHeapSizes → Build → Scatter]
 顺序。三个阶段使用同一组逻辑行号和 selection。
 
@@ -220,6 +232,45 @@ Row block    [ StringView A | StringView B | StringView C ]
                   |              |              |
 Heap block   [ A 256 KiB    | B 256 KiB    | C 1024 KiB         ]
 offset       0              256 KiB        512 KiB          1536 KiB
+```
+
+#### A 与 B 的写入性能
+
+[TupleAppendBenchmark](../../bolt/tuple/benchmarks/TupleAppendBenchmark.cpp) 在 Intel Xeon Platinum 8582C
+上使用 Spark Release、静态链接、LLVM JIT，单线程绑定 CPU 12。每种输入在独立 Segment
+上先预热一个批次，再计时多次 append。计时包含解码、块分配、写入和元数据维护，
+不含输入生成、首次编译、读回和析构。每个进程交替顺序测量 A、B 各 11 次取中位数，
+下表再对 7 个独立进程取中位数。每批 2048 行，超大行每批 4 行。
+定长列交替使用 BIGINT 和 DOUBLE。重复输入复用同一批，轮换输入逐批读取不同的预生成向量。
+
+| 每行数据 | 重复 A ns/行 | 重复 B ns/行 | 轮换 A ns/行 | 轮换 B ns/行 | 轮换耗时 A/B |
+|---|---:|---:|---:|---:|---:|
+| 8 定长 | 27.92 | 47.97 | 28.80 | 48.23 | 0.60 |
+| 64 定长 | 58.00 | 219.49 | 66.97 | 219.21 | 0.31 |
+| 8 定长 + 4 × 8 B 内联 | 46.97 | 56.74 | 52.66 | 61.04 | 0.86 |
+| 8 定长 + 4 × 32 B | 157.39 | 144.84 | 163.81 | 148.33 | 1.10 |
+| 同上，字符串 25% NULL | 139.49 | 134.12 | 100.22 | 134.23 | 0.75 |
+| 8 定长 + 4 × 256 B | 144.62 | 352.05 | 147.60 | 351.78 | 0.42 |
+| 48 定长 + 16 × 32 B | 702.79 | 612.99 | 549.05 | 613.61 | 0.89 |
+| 256 KiB + 256 KiB + 1 MiB | 433810 | 306173 | 443659 | 289986 | 1.53 |
+
+A 在定长宽表上有稳定优势，但首次编译成本需要足够多的行分摊。64 定长列首次 append
+中位耗时 A 为 21.48 ms，B 为 0.46 ms，按轮换输入的差值估算，约需再写 13.8 万行
+才能抵消首批差距。相同类型和偏移可复用编译结果，基准中的 4 个 8 定长加 4 字符串用例
+共享一个 JIT 函数，只有首个用例计入该函数的首次编译。
+
+轮换输入时，超大行的 A/B 在 1.41 到 1.79 之间。混合宽表的 A/B 在 0.77 到 1.18 之间，
+256 B 字符串的 A/B 在 0.39 到 1.01 之间。混合列结果对输入和运行环境敏感。
+保留 B 为默认路径，长时间复用布局的定长宽表可显式选择 A。测试范围仅含当前支持的标量类型。
+
+复现命令如下，CPU 编号可按机器调整。
+
+```bash
+make benchmarks-build-spark BOLT_CONAN_CONFIGURE_ONLY=1 CONAN_PERF_OPTIONS= CONAN_OVERRIDE=--no-remote BOLT_TEST_LINKAGE=static
+cmake --build --preset conan-release --target bolt_tuple_append_benchmark --parallel 24
+for i in {1..7}; do
+  taskset -c 12 _build/Release/bolt/tuple/bolt_tuple_append_benchmark > "/tmp/tuple-ab-$i.csv"
+done
 ```
 
 ### 重新 pin 与 unswizzling

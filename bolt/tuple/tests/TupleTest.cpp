@@ -29,7 +29,8 @@
 
 namespace bytedance::bolt::tuple {
 
-class TupleTest : public testing::Test, public test::VectorTestBase {
+class TupleTest : public testing::TestWithParam<TupleWriteMode>,
+                  public test::VectorTestBase {
  protected:
   static void SetUpTestSuite() {
     memory::MemoryManager::testingSetInstance({});
@@ -101,7 +102,7 @@ class TupleTest : public testing::Test, public test::VectorTestBase {
   std::shared_ptr<memory::bm::BufferManager> manager_;
 };
 
-TEST_F(TupleTest, layoutAndFlags) {
+TEST_P(TupleTest, layoutAndFlags) {
   auto schema = ROW(std::vector<TypePtr>(9, BIGINT()));
   TupleOptions options;
   options.numKeys = 8;
@@ -122,7 +123,7 @@ TEST_F(TupleTest, layoutAndFlags) {
   options.accumulators = {{16, 16}, {8, 8}};
   auto input = makeRowVector(
       {makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({2})});
-  TupleSegment segment(manager_, metadata(input, options));
+  TupleSegment segment(manager_, metadata(input, options), {}, GetParam());
   const auto& aligned = segment.metadata().layout;
   EXPECT_EQ(aligned.columns[0].null.mask, 0);
   EXPECT_EQ(aligned.columns[1].null.mask, 2);
@@ -149,10 +150,11 @@ TEST_F(TupleTest, layoutAndFlags) {
   test::assertEqualVectors(input, restored->readChunk(0, pool()));
 }
 
-TEST_F(TupleTest, emptySegmentAndPinLifetime) {
+TEST_P(TupleTest, emptySegmentAndPinLifetime) {
   auto input =
       makeRowVector({makeFlatVector<std::string>({"a long test string"})});
-  auto segment = std::make_unique<TupleSegment>(manager_, metadata(input));
+  auto segment = std::make_unique<TupleSegment>(
+      manager_, metadata(input), TupleBlockSizes{}, GetParam());
   TuplesFile::write(path(), *segment);
   auto restored = TuplesFile::read(path(), manager_);
   EXPECT_TRUE(restored->chunks().empty());
@@ -167,7 +169,7 @@ TEST_F(TupleTest, emptySegmentAndPinLifetime) {
   EXPECT_EQ(std::string_view(pin.heap(), 18), "a long test string");
 }
 
-TEST_F(TupleTest, nullInlineAndExternal) {
+TEST_P(TupleTest, nullInlineAndExternal) {
   auto input = makeRowVector(
       {makeNullableFlatVector<std::string>(
            {std::nullopt,
@@ -177,7 +179,7 @@ TEST_F(TupleTest, nullInlineAndExternal) {
             std::string(17, 'c')}),
        makeNullableFlatVector<std::string>(
            {"x", std::nullopt, "y", std::string(19, 'd'), std::nullopt})});
-  TupleSegment segment(manager_, metadata(input));
+  TupleSegment segment(manager_, metadata(input), {}, GetParam());
   SelectivityVector subset(5, false);
   subset.setValidRange(0, 3, true);
   subset.updateBounds();
@@ -202,12 +204,12 @@ TEST_F(TupleTest, nullInlineAndExternal) {
   test::assertEqualVectors(input, segment.readChunk(1, pool()));
 }
 
-TEST_F(TupleTest, noSplitWhenOnlyFirstStringFits) {
+TEST_P(TupleTest, noSplitWhenOnlyFirstStringFits) {
   auto input = makeRowVector(
       {makeFlatVector<std::string>(
            {std::string(60, 'a'), std::string(30, 'b')}),
        makeFlatVector<std::string>({"", std::string(50, 'c')})});
-  TupleSegment segment(manager_, metadata(input), {1024, 100});
+  TupleSegment segment(manager_, metadata(input), {1024, 100}, GetParam());
   segment.append(*input);
   ASSERT_EQ(segment.parts().size(), 2);
   EXPECT_EQ(segment.parts()[0].heapSize, 60);
@@ -224,13 +226,13 @@ TEST_F(TupleTest, noSplitWhenOnlyFirstStringFits) {
   test::assertEqualVectors(input, segment.readChunk(0, pool()));
 }
 
-TEST_F(TupleTest, oversizedRow) {
+TEST_P(TupleTest, oversizedRow) {
   constexpr uint32_t kSize = 256 << 10;
   auto input = makeRowVector(
       {makeFlatVector<std::string>({std::string(kSize, 'a')}),
        makeFlatVector<std::string>({std::string(kSize, 'b')}),
        makeFlatVector<std::string>({std::string(kSize * 4, 'c')})});
-  TupleSegment segment(manager_, metadata(input));
+  TupleSegment segment(manager_, metadata(input), {}, GetParam());
   segment.append(*input);
   ASSERT_EQ(segment.numHeapBlocks(), 1);
   ASSERT_EQ(segment.parts().size(), 1);
@@ -245,11 +247,12 @@ TEST_F(TupleTest, oversizedRow) {
   test::assertEqualVectors(input, segment.readChunk(0, pool()));
 }
 
-TEST_F(TupleTest, relocateOnlyMovedHeap) {
+TEST_P(TupleTest, relocateOnlyMovedHeap) {
   auto input = makeRowVector({makeFlatVector<std::string>(
       6, [](auto i) { return std::string(20, 'a' + i); })});
   auto meta = metadata(input);
-  TupleSegment segment(manager_, meta, {2 * meta->layout.rowStride, 60});
+  TupleSegment segment(
+      manager_, meta, {2 * meta->layout.rowStride, 60}, GetParam());
   segment.append(*input);
   const auto& parts = segment.parts();
   ASSERT_EQ(parts.size(), 4);
@@ -272,7 +275,7 @@ TEST_F(TupleTest, relocateOnlyMovedHeap) {
   EXPECT_EQ(parts[3].baseHeapPtr, unchanged);
 }
 
-TEST_F(TupleTest, spillAndRepinTwice) {
+TEST_P(TupleTest, spillAndRepinTwice) {
   try {
     memory::bm::diskIoScheduler().ensureReady();
   } catch (const std::exception& e) {
@@ -283,7 +286,7 @@ TEST_F(TupleTest, spillAndRepinTwice) {
     throw;
   }
   auto input = batch(3);
-  TupleSegment segment(manager_, metadata(input), {4096, 4096});
+  TupleSegment segment(manager_, metadata(input), {4096, 4096}, GetParam());
   segment.append(*input);
   const std::array blocks{segment.rowBlock(0), segment.heapBlock(0)};
   manager_->SpillBlocks(blocks);
@@ -305,12 +308,13 @@ TEST_F(TupleTest, spillAndRepinTwice) {
   EXPECT_FALSE(manager_->IsDirty(blocks[0]));
 }
 
-TEST_F(TupleTest, fileRoundTrip) {
+TEST_P(TupleTest, fileRoundTrip) {
   {
     auto input = batch(0);
     TupleOptions options;
     options.numKeys = 4;
-    TupleSegment segment(manager_, metadata(input, options), {512, 146});
+    TupleSegment segment(
+        manager_, metadata(input, options), {512, 146}, GetParam());
     for (int i = 0; i < 4; ++i) {
       segment.append(*batch(i));
     }
@@ -327,10 +331,10 @@ TEST_F(TupleTest, fileRoundTrip) {
   test::assertEqualVectors(batch(4), restored->readChunk(4, pool()));
 }
 
-TEST_F(TupleTest, invalidFile) {
+TEST_P(TupleTest, invalidFile) {
   auto input =
       makeRowVector({makeFlatVector<std::string>({std::string(20, 'x')})});
-  TupleSegment segment(manager_, metadata(input));
+  TupleSegment segment(manager_, metadata(input), {}, GetParam());
   segment.append(*input);
   TuplesFile::write(path(), segment);
   {
@@ -346,7 +350,7 @@ TEST_F(TupleTest, invalidFile) {
   EXPECT_ANY_THROW(TuplesFile::read(path(), manager_));
 }
 
-TEST_F(TupleTest, dictionarySelectionAndRollback) {
+TEST_P(TupleTest, dictionarySelectionAndRollback) {
   auto input = makeRowVector(
       {wrapInDictionary(
            makeIndices({2, 0, 1}),
@@ -355,7 +359,7 @@ TEST_F(TupleTest, dictionarySelectionAndRollback) {
        makeFlatVector<bool>({true, false, true})});
   TupleOptions options;
   options.nullable = {true, false, true};
-  TupleSegment segment(manager_, metadata(input, options), {1, 64});
+  TupleSegment segment(manager_, metadata(input, options), {1, 64}, GetParam());
   SelectivityVector rows(3);
   rows.setValid(1, false);
   rows.updateBounds();
@@ -373,5 +377,40 @@ TEST_F(TupleTest, dictionarySelectionAndRollback) {
        makeFlatVector<bool>({true, true})});
   test::assertEqualVectors(expected, restored->readChunk(0, pool()));
 }
+
+TEST_P(TupleTest, rebindColumnsAndRecoverAfterStagingFailure) {
+  auto first = makeRowVector(
+      {makeFlatVector<std::string>({std::string(40, 'x'), "inline"}),
+       makeFlatVector<int64_t>({1, 2})});
+  TupleOptions options;
+  options.nullable = {true, false};
+  TupleSegment segment(manager_, metadata(first, options), {}, GetParam());
+  segment.append(*first);
+  auto invalid = makeRowVector(
+      {makeFlatVector<std::string>(
+           {std::string(32, 'y'), std::string(300 << 10, 'z')}),
+       makeNullableFlatVector<int64_t>({3, std::nullopt})});
+  EXPECT_ANY_THROW(segment.append(*invalid));
+  ASSERT_EQ(segment.chunks().size(), 1);
+  ASSERT_EQ(segment.parts().size(), 1);
+  auto next = makeRowVector(
+      {makeNullableFlatVector<std::string>(
+           {std::nullopt, std::string(24, 'a')}),
+       wrapInDictionary(makeIndices({1, 0}), makeFlatVector<int64_t>({4, 5}))});
+  segment.append(*next);
+  ASSERT_EQ(segment.parts().size(), 2);
+  EXPECT_EQ(segment.parts()[1].heapBlockOffset, 40);
+  EXPECT_EQ(segment.parts()[1].heapSize, 24);
+  test::assertEqualVectors(first, segment.readChunk(0, pool()));
+  test::assertEqualVectors(next, segment.readChunk(1, pool()));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WriteMode,
+    TupleTest,
+    testing::Values(TupleWriteMode::kRow, TupleWriteMode::kColumn),
+    [](const testing::TestParamInfo<TupleWriteMode>& info) {
+      return info.param == TupleWriteMode::kRow ? "Row" : "Column";
+    });
 
 } // namespace bytedance::bolt::tuple

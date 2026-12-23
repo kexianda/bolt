@@ -19,6 +19,7 @@
 #include "bolt/common/memory/bm/BufferManager.h"
 #include "bolt/tuple/TupleLayout.h"
 #include "bolt/vector/ComplexVector.h"
+#include "bolt/vector/DecodedVector.h"
 
 namespace bytedance::bolt::tuple {
 
@@ -40,6 +41,11 @@ struct TupleChunk {
   uint32_t numParts;
   vector_size_t numRows;
 };
+
+// Row-wise staging (A) or column-wise scatter with a heap size pass (B).
+enum class TupleWriteMode { kRow, kColumn };
+
+class TupleRowWriter;
 
 struct TupleBlockSizes {
   uint32_t row{256 << 10};
@@ -79,7 +85,8 @@ class TupleSegment {
   TupleSegment(
       std::shared_ptr<memory::bm::BufferManager> manager,
       std::shared_ptr<const TupleMetadata> metadata,
-      TupleBlockSizes sizes = {});
+      TupleBlockSizes sizes = {},
+      TupleWriteMode mode = TupleWriteMode::kColumn);
 
   TupleSegment(const TupleSegment&) = delete;
   TupleSegment& operator=(const TupleSegment&) = delete;
@@ -114,6 +121,13 @@ class TupleSegment {
   }
 
  private:
+  void appendRows(
+      const std::vector<DecodedVector>& decoded,
+      std::span<const vector_size_t> indices);
+  void appendColumns(
+      const std::vector<DecodedVector>& decoded,
+      std::span<const vector_size_t> indices);
+
   friend class TuplesFile;
   friend class TupleTest;
   struct Block {
@@ -133,6 +147,8 @@ class TupleSegment {
   std::shared_ptr<memory::bm::BufferManager> manager_;
   std::shared_ptr<const TupleMetadata> metadata_;
   TupleBlockSizes sizes_;
+  TupleWriteMode mode_;
+  std::shared_ptr<TupleRowWriter> rowWriter_;
   std::vector<TupleChunk> chunks_;
   std::vector<TupleChunkPart> parts_;
   std::vector<Block> rowBlocks_;

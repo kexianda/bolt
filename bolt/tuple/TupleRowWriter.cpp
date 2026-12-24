@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
+#include "bolt/tuple/TupleComplex.h"
 #include "bolt/tuple/TupleSegment.h"
-#include "bolt/tuple/TupleString.h"
 
 #ifdef ENABLE_BOLT_JIT
 #include <llvm/IR/IRBuilder.h>
@@ -29,14 +29,16 @@ namespace bytedance::bolt::tuple {
 class TupleRowWriter {
  public:
   TupleRowWriter(const TupleMetadata& metadata, memory::MemoryPool* pool)
-      : layout_(metadata.layout), pool_(pool) {
+      : layout_(metadata.layout), type_(*metadata.type), pool_(pool) {
 #ifdef ENABLE_BOLT_JIT
     flat_.resize(layout_.columns.size());
     compile(metadata);
 #else
     for (const auto& type : metadata.type->children()) {
       encoders_.push_back(
-          BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(encoder, type->kind()));
+          type->isPrimitiveType()
+              ? BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(encoder, type->kind())
+              : encodeComplex);
     }
 #endif
   }
@@ -51,10 +53,18 @@ class TupleRowWriter {
   }
 
   void bind(const std::vector<DecodedVector>& columns) {
+    if (layout_.hasComplex) {
+      nested_.clear();
+      nested_.reserve(columns.size());
+      for (const auto& column : columns) {
+        nested_.emplace_back(column);
+      }
+    }
 #ifdef ENABLE_BOLT_JIT
     for (size_t i = 0; i < columns.size(); ++i) {
       const auto& column = columns[i];
-      flat_[i] = column.isIdentityMapping() && !column.mayHaveNulls()
+      flat_[i] = type_.childAt(i)->isPrimitiveType() &&
+              column.isIdentityMapping() && !column.mayHaveNulls()
           ? column.data<char>()
           : nullptr;
     }
@@ -81,21 +91,49 @@ class TupleRowWriter {
     return used_;
   }
 
-  void copyHeap(char* row, char* destination) const {
+  void copyHeap(char* row, char* destination, uint32_t blockOffset) const {
     memcpy(destination, buffer_, used_);
-    for (auto c : layout_.variableColumns) {
-      auto* value = row + layout_.columns[c].offset;
-      // NULL slots were zeroed with the row.
-      if (!StringView::isInline(folly::loadUnaligned<uint32_t>(value))) {
-        detail::relocateString(
-            value, 0, reinterpret_cast<uintptr_t>(destination));
-      }
-    }
+    detail::visitReferences(
+        layout_, type_, row, [&](const Type& type, char* slot) {
+          if (!type.isPrimitiveType()) {
+            folly::storeUnaligned(
+                slot, folly::loadUnaligned<uint32_t>(slot) + blockOffset);
+          } else if (!StringView::isInline(
+                         folly::loadUnaligned<uint32_t>(slot))) {
+            detail::relocateString(
+                slot, 0, reinterpret_cast<uintptr_t>(destination));
+          }
+        });
   }
 
  private:
-  void stage(char* slot, StringView value) {
-    const auto required = used_ + value.size();
+  static void encodeComplex(
+      TupleRowWriter* writer,
+      const DecodedVector* columns,
+      vector_size_t index,
+      char* row,
+      uint32_t c) {
+    detail::HeapWriter heap{
+        writer->buffer_,
+        writer->used_,
+        uint32_t(writer->capacity_),
+        [writer](detail::HeapWriter& heap) {
+          writer->ensureCapacity(heap.position);
+          heap.base = writer->buffer_;
+          heap.limit = writer->capacity_;
+        }};
+    detail::encodeNested(
+        columns[c],
+        writer->nested_[c],
+        index,
+        writer->layout_.columns[c],
+        writer->layout_.childLayouts[c].get(),
+        row,
+        heap);
+    writer->used_ = heap.position;
+  }
+
+  void ensureCapacity(uint64_t required) {
     if (required > capacity_) {
       BOLT_USER_CHECK_LE(required, UINT32_MAX, "Tuple heap overflow");
       uint64_t next = capacity_ ? capacity_ : 256 << 10;
@@ -107,6 +145,11 @@ class TupleRowWriter {
                   : pool_->allocate(next));
       capacity_ = next;
     }
+  }
+
+  void stage(char* slot, StringView value) {
+    const auto required = uint64_t(used_) + value.size();
+    ensureCapacity(required);
     // Offsets remain valid if a later column moves the scratch buffer.
     folly::storeUnaligned(slot + detail::kPointerOffset, uintptr_t(used_));
     memcpy(buffer_ + used_, value.data(), value.size());
@@ -185,8 +228,9 @@ class TupleRowWriter {
           for (uint32_t c = 0; c < layout_.columns.size(); ++c) {
             const auto kind = metadata.type->childAt(c)->kind();
             llvm::BasicBlock* next = nullptr;
-            if (kind != TypeKind::VARCHAR && kind != TypeKind::VARBINARY &&
-                kind != TypeKind::BOOLEAN) {
+            const bool scalar = metadata.type->childAt(c)->isPrimitiveType();
+            if (scalar && kind != TypeKind::VARCHAR &&
+                kind != TypeKind::VARBINARY && kind != TypeKind::BOOLEAN) {
               auto* raw = b.CreateLoad(
                   ptr, b.CreateConstGEP1_64(ptr, fn->getArg(4), c));
               next = block();
@@ -205,8 +249,9 @@ class TupleRowWriter {
               b.CreateBr(next);
               b.SetInsertPoint(slow);
             }
-            auto address =
-                BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(helperAddress, kind);
+            auto address = scalar
+                ? BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(helperAddress, kind)
+                : reinterpret_cast<uintptr_t>(&encodeComplex);
             auto* callee = b.CreateIntToPtr(b.getInt64(address), ptr);
             b.CreateCall(
                 helper,
@@ -243,6 +288,8 @@ class TupleRowWriter {
 #endif
 
   const TupleLayout& layout_;
+  const RowType& type_;
+  std::vector<detail::NestedInput> nested_;
   memory::MemoryPool* pool_;
   char* buffer_{nullptr};
   uint64_t capacity_{0};
@@ -296,7 +343,7 @@ void TupleSegment::appendRows(
         part->heapBlockOffset = tail.used;
         part->baseHeapPtr = reinterpret_cast<uintptr_t>(heapBase);
       }
-      rowWriter_->copyHeap(row, heapBase + tail.used);
+      rowWriter_->copyHeap(row, heapBase + tail.used, tail.used);
       heapRemaining -= size;
       tail.used += size;
       part->heapSize += size;

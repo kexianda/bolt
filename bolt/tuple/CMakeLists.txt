@@ -1,4 +1,4 @@
-bolt_add_library(bolt_tuple TupleLayout.cpp TupleSegment.cpp TupleRowWriter.cpp TuplesFile.cpp)
+bolt_add_library(bolt_tuple TupleComplex.cpp TupleLayout.cpp TupleSegment.cpp TupleRowWriter.cpp TuplesFile.cpp)
 target_link_libraries(
   bolt_tuple
   PUBLIC
@@ -10,6 +10,9 @@ target_link_libraries(
 if(BOLT_BUILD_TESTING)
   add_executable(bolt_tuple_test tests/TupleTest.cpp)
   target_link_libraries(bolt_tuple_test PRIVATE bolt_gtest_main)
+  if(BOLT_ENABLE_PRESTO_FUNCTIONS)
+    target_compile_definitions(bolt_tuple_test PRIVATE BOLT_TUPLE_TEST_PRESTO_TYPES)
+  endif()
   add_test(NAME bolt_tuple_test COMMAND bolt_tuple_test)
 endif()
 

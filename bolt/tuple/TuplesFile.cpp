@@ -16,14 +16,17 @@
 
 #include "bolt/tuple/TuplesFile.h"
 
-#include "bolt/tuple/TupleString.h"
+#include "bolt/tuple/TupleComplex.h"
 
+#include <algorithm>
 #include <fstream>
 
 namespace bytedance::bolt::tuple {
 namespace {
 
 constexpr uint64_t kMagicVersion = 0x3153454c50555442; // BTUPLES1
+constexpr uint64_t kExtendedVersion = 0x3253454c50555442; // BTUPLES2
+constexpr uint8_t kLogicalType = 0xff; // Outside the TypeKind range.
 
 template <typename T>
 void put(std::ostream& out, T value) {
@@ -39,10 +42,108 @@ T get(std::istream& in) {
   return value;
 }
 
+void writeName(std::ostream& out, const std::string& name) {
+  put<uint64_t>(out, name.size());
+  out.write(name.data(), name.size());
+}
+
+std::string readName(std::istream& in, uint64_t end) {
+  const auto length = get<uint64_t>(in);
+  const uint64_t pos = in.tellg();
+  BOLT_USER_CHECK(
+      pos <= end && length <= end - pos, "Invalid tuple column name");
+  std::string name(length, char{0});
+  in.read(name.data(), length);
+  return name;
+}
+
+bool isLogicalType(const Type& type) {
+  return std::string_view(type.name()) != type.kindName();
+}
+
+// ARRAY and MAP have implicit arity. Only ROW fields have names.
+void writeType(std::ostream& out, const Type& type) {
+  if (isLogicalType(type)) {
+    put(out, kLogicalType);
+    writeName(out, type.name());
+    if (type.isDecimal()) {
+      const auto [precision, scale] = getDecimalPrecisionScale(type);
+      put<uint8_t>(out, precision);
+      put<uint8_t>(out, scale);
+    } else {
+      const auto registered = getType(type.name(), {});
+      BOLT_USER_CHECK(
+          type.parameters().empty() && registered && type == *registered,
+          "Unsupported tuple logical type {}",
+          type.toString());
+    }
+    return;
+  }
+  put<uint8_t>(out, static_cast<uint8_t>(type.kind()));
+  if (type.isRow()) {
+    put<uint32_t>(out, type.size());
+  }
+  for (uint32_t i = 0; i < type.size(); ++i) {
+    if (type.isRow()) {
+      writeName(out, type.asRow().nameOf(i));
+    }
+    writeType(out, *type.childAt(i));
+  }
+}
+
+TypePtr
+readType(std::istream& in, uint64_t end, bool extended, uint32_t depth) {
+  BOLT_USER_CHECK_LE(depth, 64, "Tuple nesting too deep");
+  const auto tag = get<uint8_t>(in);
+  if (extended && tag == kLogicalType) {
+    const auto name = readName(in, end);
+    if (isDecimalName(name)) {
+      const auto precision = get<uint8_t>(in);
+      const auto scale = get<uint8_t>(in);
+      return DECIMAL(precision, scale);
+    }
+    auto type = getType(name, {});
+    BOLT_USER_CHECK(
+        type && isLogicalType(*type) && type->parameters().empty(),
+        "Unknown tuple logical type {}",
+        name);
+    return type;
+  }
+  const auto kind = static_cast<TypeKind>(tag);
+  if (extended) {
+    if (kind == TypeKind::ARRAY) {
+      return ARRAY(readType(in, end, true, depth + 1));
+    }
+    if (kind == TypeKind::MAP) {
+      auto key = readType(in, end, true, depth + 1);
+      return MAP(std::move(key), readType(in, end, true, depth + 1));
+    }
+    if (kind == TypeKind::ROW) {
+      std::vector<std::string> names;
+      std::vector<TypePtr> types;
+      for (auto n = get<uint32_t>(in); n; --n) {
+        names.push_back(readName(in, end));
+        types.push_back(readType(in, end, true, depth + 1));
+      }
+      return ROW(std::move(names), std::move(types));
+    }
+  }
+  BOLT_USER_CHECK_LE(
+      static_cast<uint8_t>(kind), static_cast<uint8_t>(TypeKind::HUGEINT));
+  return createScalarType(kind);
+}
+
 void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
   const uint64_t start = out.tellp();
-  put(out, kMagicVersion);
   const auto& meta = *footer.metadata;
+  const bool extended = meta.layout.hasComplex ||
+      std::any_of(meta.type->children().begin(),
+                  meta.type->children().end(),
+                  [](const TypePtr& type) { return isLogicalType(*type); });
+  put(out, extended ? kExtendedVersion : kMagicVersion);
+  if (extended) {
+    put<uint8_t>(out, static_cast<uint8_t>(meta.layout.complexFormat));
+  }
   const auto& options = meta.options;
   put(out, meta.layout.rowStride);
   put(out, options.numKeys);
@@ -50,11 +151,9 @@ void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
   put<uint8_t>(out, options.hasNext);
   put(out, meta.type->size());
   for (uint32_t i = 0; i < meta.type->size(); ++i) {
-    put<uint8_t>(out, static_cast<uint8_t>(meta.type->childAt(i)->kind()));
+    writeType(out, *meta.type->childAt(i));
     put<uint8_t>(out, options.nullable.empty() || options.nullable[i]);
-    const auto& name = meta.type->nameOf(i);
-    put<uint64_t>(out, name.size());
-    out.write(name.data(), name.size());
+    writeName(out, meta.type->nameOf(i));
   }
   put<uint64_t>(out, options.accumulators.size());
   for (const auto& state : options.accumulators) {
@@ -87,10 +186,15 @@ void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
 
 TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
   TuplesFileFooter footer;
-  BOLT_USER_CHECK_EQ(
-      get<uint64_t>(in), kMagicVersion, "Unsupported TuplesFile");
-  const auto stride = get<uint32_t>(in);
+  const auto version = get<uint64_t>(in);
+  BOLT_USER_CHECK(
+      version == kMagicVersion || version == kExtendedVersion,
+      "Unsupported TuplesFile");
   TupleOptions options;
+  if (version == kExtendedVersion) {
+    options.complexFormat = static_cast<TupleComplexFormat>(get<uint8_t>(in));
+  }
+  const auto stride = get<uint32_t>(in);
   options.numKeys = get<uint32_t>(in);
   options.hasProbedFlag = get<uint8_t>(in);
   options.hasNext = get<uint8_t>(in);
@@ -98,16 +202,9 @@ TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
   std::vector<TypePtr> types;
   const auto columns = get<uint32_t>(in);
   for (uint32_t i = 0; i < columns; ++i) {
-    const auto kind = get<uint8_t>(in);
-    BOLT_USER_CHECK_LE(kind, static_cast<uint8_t>(TypeKind::HUGEINT));
-    types.push_back(createScalarType(static_cast<TypeKind>(kind)));
+    types.push_back(readType(in, end, version == kExtendedVersion, 1));
     options.nullable.push_back(get<uint8_t>(in));
-    const auto length = get<uint64_t>(in);
-    const uint64_t pos = in.tellg();
-    BOLT_USER_CHECK(
-        pos <= end && length <= end - pos, "Invalid tuple column name");
-    auto& name = names.emplace_back(length, char{0});
-    in.read(name.data(), length);
+    names.push_back(readName(in, end));
   }
   for (auto n = get<uint64_t>(in); n; --n) {
     options.accumulators.push_back({get<uint32_t>(in), get<uint32_t>(in)});
@@ -201,33 +298,48 @@ void validate(const TuplesFileFooter& footer, uint64_t dataSize) {
 // The file stores offsets from the part slice, whereas runtime pointers
 // include the block base and slice offset. Never follow a file address.
 void convertPart(
-    const TupleLayout& layout,
+    const TupleMetadata& meta,
     const TupleChunkPart& part,
     char* rows,
     uintptr_t from,
-    uintptr_t to) {
+    uintptr_t to,
+    const char* heap = nullptr) {
+  const auto& layout = meta.layout;
   uint64_t cursor = 0;
   for (uint32_t i = 0; i < part.count; ++i, rows += layout.rowStride) {
     const auto start = cursor;
-    for (const auto c : layout.variableColumns) {
-      const auto& field = layout.columns[c];
-      if (field.null.test(rows)) {
-        continue;
-      }
-      auto* value = rows + field.offset;
-      const auto size = folly::loadUnaligned<uint32_t>(value);
-      if (StringView::isInline(size)) {
-        continue;
-      }
-      BOLT_USER_CHECK_LE(size, INT32_MAX);
-      BOLT_USER_CHECK_LE(
-          size, part.heapSize - cursor, "String outside tuple heap");
-      const auto stored =
-          folly::loadUnaligned<uintptr_t>(value + detail::kPointerOffset);
-      BOLT_USER_CHECK_EQ(stored, from + cursor, "Invalid tuple string offset");
-      detail::relocateString(value, from, to);
-      cursor += size;
-    }
+    detail::visitReferences(
+        layout, *meta.type, rows, [&](const Type& type, char* value) {
+          if (!type.isPrimitiveType()) {
+            auto ref = folly::loadUnaligned<HeapRef>(value);
+            BOLT_USER_CHECK_GE(ref.size, 8);
+            BOLT_USER_CHECK_LE(ref.size, part.heapSize - cursor);
+            BOLT_USER_CHECK_EQ(
+                ref.offset,
+                (from ? part.heapBlockOffset : 0) + cursor,
+                "Invalid tuple collection offset");
+            if (heap) {
+              detail::validateCollection(type, {heap + cursor, ref.size});
+            }
+            ref.offset = (to ? part.heapBlockOffset : 0) + cursor;
+            folly::storeUnaligned(value, ref);
+            cursor += ref.size;
+            return;
+          }
+          const auto size = folly::loadUnaligned<uint32_t>(value);
+          if (StringView::isInline(size)) {
+            return;
+          }
+          BOLT_USER_CHECK_LE(size, INT32_MAX);
+          BOLT_USER_CHECK_LE(
+              size, part.heapSize - cursor, "String outside tuple heap");
+          const auto stored =
+              folly::loadUnaligned<uintptr_t>(value + detail::kPointerOffset);
+          BOLT_USER_CHECK_EQ(
+              stored, from + cursor, "Invalid tuple string offset");
+          detail::relocateString(value, from, to);
+          cursor += size;
+        });
     if (layout.rowHeapSizeOffset) {
       BOLT_USER_CHECK_EQ(
           folly::loadUnaligned<uint32_t>(rows + *layout.rowHeapSizeOffset),
@@ -258,7 +370,7 @@ void TuplesFile::write(const std::string& path, const TupleSegment& segment) {
       // Pins might be held by readers. Only rewrite the scratch copy.
       scratch.assign(data, data + bytes);
       convertPart(
-          layout,
+          *footer.metadata,
           part,
           scratch.data(),
           part.baseHeapPtr + part.heapBlockOffset,
@@ -321,11 +433,12 @@ std::unique_ptr<TupleSegment> TuplesFile::read(
       part.baseHeapPtr = reinterpret_cast<uintptr_t>(heap.Ptr());
     }
     convertPart(
-        footer.metadata->layout,
+        *footer.metadata,
         part,
         rows.Ptr() + part.rowBlockOffset,
         0,
-        part.baseHeapPtr + part.heapBlockOffset);
+        part.baseHeapPtr + part.heapBlockOffset,
+        heap.valid() ? heap.Ptr() + part.heapBlockOffset : nullptr);
   }
   return segment;
 }

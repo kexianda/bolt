@@ -20,6 +20,12 @@
 
 namespace bytedance::bolt::tuple {
 
+// Persisted in BTUPLES2. Keep the numeric values stable.
+enum class TupleComplexFormat : uint8_t {
+  kNormal = 0,
+  kDenseRow = 1,
+};
+
 struct TupleOptions {
   struct Accumulator {
     uint32_t size;
@@ -32,6 +38,7 @@ struct TupleOptions {
   std::vector<Accumulator> accumulators;
   bool hasProbedFlag{false};
   bool hasNext{false};
+  TupleComplexFormat complexFormat{TupleComplexFormat::kNormal};
 };
 
 struct TupleBit {
@@ -52,11 +59,21 @@ struct TupleField {
   TupleBit null;
 };
 
+struct HeapRef {
+  uint32_t offset; // Relative to the heap block, not the part.
+  uint32_t size;
+};
+
 struct TupleLayout {
   TupleLayout(const RowType& type, const TupleOptions& options);
 
   // Indexed by logical input column, even when states precede dependents.
   std::vector<TupleField> columns;
+  // Non-null only for inline ROW fields. Collection children live on heap.
+  std::vector<std::shared_ptr<const TupleLayout>> childLayouts;
+  TupleComplexFormat complexFormat;
+  bool hasComplex{false};
+  bool hasStringPointers{false};
   std::vector<TupleField> accumulators;
   std::vector<uint32_t> variableColumns;
   TupleBit freeFlag;
@@ -65,6 +82,9 @@ struct TupleLayout {
   std::optional<uint32_t> rowHeapSizeOffset;
   uint32_t alignment{1};
   uint32_t rowStride;
+
+ private:
+  TupleLayout(const RowType& type, const TupleOptions& options, bool nested);
 };
 
 struct TupleMetadata {

@@ -52,12 +52,69 @@ struct TupleBlockSizes {
   uint32_t heap{256 << 10};
 };
 
+// Borrowed Normal-format column within a collection. Keep the pin alive.
+// ARRAY has column 0, MAP has keys (0) and values (1).
+class TupleColumnView {
+ public:
+  static TupleColumnView fromCollection(
+      const Type& type,
+      std::string_view payload,
+      uint32_t column = 0);
+
+  const Type& type() const {
+    return *type_;
+  }
+
+  uint32_t size() const {
+    return size_;
+  }
+
+  bool isNullAt(uint32_t index) const;
+
+  // Materialize just this column, including nested children. The returned
+  // vector owns its storage and can outlive the pin.
+  VectorPtr toVector(memory::MemoryPool* pool) const;
+
+  // Project an inline child column from ARRAY(ROW(...)) or a MAP column.
+  TupleColumnView childAt(uint32_t column) const;
+
+  // For nested ARRAY or MAP elements, after checking isNullAt().
+  TupleColumnView collectionAt(uint32_t index, uint32_t column = 0) const;
+
+  // Returns the packed fixed-width value or the string/binary bytes.
+  // Check isNullAt() first. Fixed values may be unaligned.
+  std::string_view bytesAt(uint32_t index) const;
+
+ private:
+  TupleColumnView(
+      const TypePtr& type,
+      std::string_view bytes,
+      uint32_t size,
+      uint32_t flags);
+  std::string_view slice(uint32_t index) const;
+
+  TypePtr type_;
+  uint32_t size_;
+  uint32_t width_{0};
+  std::string_view bitmap_;
+  std::string_view table_;
+  std::string_view data_;
+};
+
 // Row and string pointers are valid only while this object is alive.
 class PinnedTuplePart {
  public:
   const char* rows() const {
     return rows_.Ptr() + part_.rowBlockOffset;
   }
+
+  // HeapRef offsets include the part offset.
+  const char* heapBase() const {
+    return heap_.valid() ? heap_.Ptr() : nullptr;
+  }
+
+  TupleColumnView
+  collectionColumn(const Type& type, HeapRef ref, uint32_t column = 0) const;
 
   const char* heap() const {
     return heap_.valid() ? heap_.Ptr() + part_.heapBlockOffset : nullptr;
@@ -94,6 +151,16 @@ class TupleSegment {
   void append(const RowVector& input);
   void append(const RowVector& input, const SelectivityVector& rows);
   PinnedTuplePart pinPart(uint32_t index);
+
+  // Convert a chunk to an owning RowVector. Selection indices are relative
+  // to the whole chunk. Rows are compacted in input order. An empty column
+  // list means all fields, otherwise output follows the requested order.
+  RowVectorPtr toVector(
+      uint32_t index,
+      memory::MemoryPool* pool,
+      const SelectivityVector* rows = nullptr,
+      std::span<const uint32_t> columns = {});
+
   RowVectorPtr readChunk(uint32_t index, memory::MemoryPool* pool);
 
   const TupleMetadata& metadata() const {

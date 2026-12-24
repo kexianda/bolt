@@ -95,10 +95,40 @@ uint32_t layoutGroup(std::span<const Field> fields, uint32_t begin) {
   return std::get<1>(best);
 }
 
+void checkType(const Type& type, uint32_t depth) {
+  BOLT_USER_CHECK_LE(depth, 64, "Tuple nesting too deep");
+  if (type.isRow() || type.isMap() || type.isArray()) {
+    for (uint32_t i = 0; i < type.size(); ++i) {
+      checkType(*type.childAt(i), depth + 1);
+    }
+    return;
+  }
+  BOLT_USER_CHECK(
+      type.isPrimitiveType() && type.kind() <= TypeKind::HUGEINT,
+      "Unsupported tuple type {}",
+      type.toString());
+}
+
 } // namespace
 
 TupleLayout::TupleLayout(const RowType& type, const TupleOptions& options)
-    : columns(type.size()), accumulators(options.accumulators.size()) {
+    : TupleLayout(type, options, false) {}
+
+TupleLayout::TupleLayout(
+    const RowType& type,
+    const TupleOptions& options,
+    bool nested)
+    : columns(type.size()),
+      childLayouts(type.size()),
+      complexFormat(options.complexFormat),
+      accumulators(options.accumulators.size()) {
+  if (!nested) {
+    BOLT_USER_CHECK(
+        complexFormat == TupleComplexFormat::kNormal ||
+            complexFormat == TupleComplexFormat::kDenseRow,
+        "Unknown tuple complex format");
+    checkType(type, 0);
+  }
   BOLT_USER_CHECK_LE(options.numKeys, type.size());
   BOLT_USER_CHECK(
       options.nullable.empty() || options.nullable.size() == type.size());
@@ -107,13 +137,14 @@ TupleLayout::TupleLayout(const RowType& type, const TupleOptions& options)
   auto addColumn = [&](uint32_t i) {
     const auto& child = type.childAt(i);
     const auto kind = child->kind();
-    BOLT_USER_CHECK(
-        child->isPrimitiveType() && kind != TypeKind::UNKNOWN &&
-            *child == *createScalarType(kind),
-        "Unsupported tuple type {}",
-        child->toString());
-    const uint32_t width =
-        kind == TypeKind::BOOLEAN ? sizeof(bool) : sizeOfTypeKind(kind);
+    uint32_t width;
+    if (childLayouts[i]) {
+      width = childLayouts[i]->rowStride;
+    } else if (!child->isPrimitiveType()) {
+      width = sizeof(HeapRef);
+    } else {
+      width = kind == TypeKind::BOOLEAN ? sizeof(bool) : sizeOfTypeKind(kind);
+    }
     fields.push_back(
         {width,
          1,
@@ -130,14 +161,31 @@ TupleLayout::TupleLayout(const RowType& type, const TupleOptions& options)
     fields.clear();
   };
   for (uint32_t i = 0; i < type.size(); ++i) {
-    if (type.childAt(i)->isVarchar() || type.childAt(i)->isVarbinary()) {
+    const auto& child = type.childAt(i);
+    hasComplex |= !child->isPrimitiveType();
+    if (child->isRow() && complexFormat == TupleComplexFormat::kNormal) {
+      childLayouts[i] = std::shared_ptr<const TupleLayout>(
+          new TupleLayout(child->asRow(), {}, true));
+      hasStringPointers |= childLayouts[i]->hasStringPointers;
+      if (!childLayouts[i]->variableColumns.empty()) {
+        variableColumns.push_back(i);
+      }
+    } else if (!child->isPrimitiveType()) {
+      variableColumns.push_back(i);
+    } else if (child->isVarchar() || child->isVarbinary()) {
+      hasStringPointers = true;
       variableColumns.push_back(i);
     }
-    if (i < options.numKeys) {
+    if (nested || i < options.numKeys) {
       addColumn(i);
     }
   }
   placeGroups();
+
+  if (nested) {
+    rowStride = cursor;
+    return;
+  }
 
   // Only unused high bits of the last key group are eligible for flags.
   uint32_t bit = options.numKeys % 8;

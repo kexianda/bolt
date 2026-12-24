@@ -15,7 +15,7 @@
  */
 
 #include "bolt/tuple/TupleSegment.h"
-#include "bolt/tuple/TupleString.h"
+#include "bolt/tuple/TupleComplex.h"
 
 #include "bolt/vector/DecodedVector.h"
 #include "bolt/vector/FlatVector.h"
@@ -56,17 +56,17 @@ void scatter(
   }
 }
 
-template <TypeKind Kind>
+template <TypeKind Kind, typename RowAt>
 void gather(
     BaseVector& output,
     vector_size_t first,
     uint32_t count,
     const TupleField& field,
-    const char* row,
-    uint32_t stride) {
+    const RowAt& rowAt) {
   using T = typename TypeTraits<Kind>::NativeType;
   auto* flat = output.asFlatVector<T>();
-  for (uint32_t i = 0; i < count; ++i, row += stride) {
+  for (uint32_t i = 0; i < count; ++i) {
+    const auto* row = rowAt(i);
     if (field.null.test(row)) {
       flat->setNull(first + i, true);
     } else if constexpr (Kind == TypeKind::BOOLEAN) {
@@ -107,6 +107,10 @@ TupleSegment::TupleSegment(
       mode_(mode) {
   BOLT_CHECK_NOT_NULL(manager_);
   BOLT_CHECK_NOT_NULL(metadata_);
+  BOLT_USER_CHECK(
+      !metadata_->layout.hasComplex ||
+          metadata_->layout.complexFormat == TupleComplexFormat::kNormal,
+      "DenseRow tuple encoding is not implemented");
   BOLT_USER_CHECK_GT(sizes_.row, 0);
   BOLT_USER_CHECK_GT(sizes_.heap, 0);
   BOLT_USER_CHECK_LE(
@@ -191,10 +195,32 @@ void TupleSegment::appendColumns(
     const std::vector<DecodedVector>& decoded,
     std::span<const vector_size_t> indices) {
   const auto& layout = metadata_->layout;
+  std::vector<detail::NestedInput> nested;
+  if (layout.hasComplex) {
+    nested.reserve(decoded.size());
+    for (const auto& column : decoded) {
+      nested.emplace_back(column);
+    }
+  }
   std::vector<uint32_t> heapSizes(
       layout.rowHeapSizeOffset ? indices.size() : 0, 0);
   for (auto c : layout.variableColumns) {
     const auto& column = decoded[c];
+    if (!metadata_->type->childAt(c)->isPrimitiveType()) {
+      for (size_t i = 0; i < indices.size(); ++i) {
+        detail::HeapWriter heap{nullptr, heapSizes[i], UINT32_MAX};
+        detail::encodeNested(
+            column,
+            nested[c],
+            indices[i],
+            layout.columns[c],
+            layout.childLayouts[c].get(),
+            nullptr,
+            heap);
+        heapSizes[i] = heap.position;
+      }
+      continue;
+    }
     for (size_t i = 0; i < indices.size(); ++i) {
       if (!column.isNullAt(indices[i])) {
         const auto value = column.valueAt<StringView>(indices[i]);
@@ -271,6 +297,26 @@ void TupleSegment::appendColumns(
       }
     }
     for (uint32_t c = 0; c < decoded.size(); ++c) {
+      if (!metadata_->type->childAt(c)->isPrimitiveType()) {
+        auto* base = heap ? heapPin.Ptr() : nullptr;
+        for (uint32_t i = 0; i < part.count; ++i) {
+          uint32_t start = heap ? cursors[i] - base : 0;
+          detail::HeapWriter writer{
+              base, start, uint32_t(part.heapBlockOffset + part.heapSize)};
+          detail::encodeNested(
+              decoded[c],
+              nested[c],
+              indices[first + i],
+              layout.columns[c],
+              layout.childLayouts[c].get(),
+              data + i * stride,
+              writer);
+          if (heap) {
+            cursors[i] = base + writer.position;
+          }
+        }
+        continue;
+      }
       BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(
           scatter,
           metadata_->type->childAt(c)->kind(),
@@ -303,18 +349,23 @@ PinnedTuplePart TupleSegment::pinPart(uint32_t index) {
     heap = manager_->Pin(heapBlock(part.heapBlockIdx));
     const auto base = reinterpret_cast<uintptr_t>(heap.Ptr());
     if (part.baseHeapPtr != base) {
-      manager_->MarkDirty(rows.block());
       const auto& layout = metadata_->layout;
-      for (auto c : layout.variableColumns) {
-        const auto& field = layout.columns[c];
+      if (layout.hasStringPointers) {
+        bool dirty = false;
         auto* row = rows.Ptr() + part.rowBlockOffset;
         for (uint32_t i = 0; i < part.count; ++i, row += layout.rowStride) {
-          auto* value = row + field.offset;
-          if (field.null.test(row) ||
-              StringView::isInline(folly::loadUnaligned<uint32_t>(value))) {
-            continue;
-          }
-          detail::relocateString(value, part.baseHeapPtr, base);
+          detail::visitReferences(
+              layout, *metadata_->type, row, [&](const Type& type, char* slot) {
+                if (type.isPrimitiveType() &&
+                    !StringView::isInline(
+                        folly::loadUnaligned<uint32_t>(slot))) {
+                  if (!dirty) {
+                    manager_->MarkDirty(rows.block());
+                    dirty = true;
+                  }
+                  detail::relocateString(slot, part.baseHeapPtr, base);
+                }
+              });
         }
       }
       part.baseHeapPtr = base;
@@ -324,28 +375,100 @@ PinnedTuplePart TupleSegment::pinPart(uint32_t index) {
 }
 
 RowVectorPtr TupleSegment::readChunk(uint32_t index, memory::MemoryPool* pool) {
+  return toVector(index, pool);
+}
+
+RowVectorPtr TupleSegment::toVector(
+    uint32_t index,
+    memory::MemoryPool* pool,
+    const SelectivityVector* rows,
+    std::span<const uint32_t> columns) {
   const auto& chunk = chunks_.at(index);
-  auto result = std::static_pointer_cast<RowVector>(
-      BaseVector::create(metadata_->type, chunk.numRows, pool));
-  const auto& layout = metadata_->layout;
-  vector_size_t first = 0;
-  for (uint32_t p = 0; p < chunk.numParts; ++p) {
-    const auto id = chunk.firstPart + p;
-    auto pin = pinPart(id);
-    const auto count = parts_[id].count;
-    for (uint32_t c = 0; c < layout.columns.size(); ++c) {
-      BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(
-          gather,
-          metadata_->type->childAt(c)->kind(),
-          *result->childAt(c),
-          first,
-          count,
-          layout.columns[c],
-          pin.rows(),
-          layout.rowStride);
+  if (rows) {
+    BOLT_USER_CHECK_EQ(
+        rows->size(), chunk.numRows, "Invalid tuple selection size");
+    if (rows->isAllSelected()) {
+      rows = nullptr;
     }
-    first += count;
   }
+
+  RowTypePtr type = metadata_->type;
+  if (!columns.empty()) {
+    std::vector<std::string> names;
+    std::vector<TypePtr> types;
+    names.reserve(columns.size());
+    types.reserve(columns.size());
+    for (auto c : columns) {
+      BOLT_USER_CHECK_LT(c, type->size(), "Invalid tuple column");
+      names.push_back(type->nameOf(c));
+      types.push_back(type->childAt(c));
+    }
+    type = ROW(std::move(names), std::move(types));
+  }
+
+  auto result = BaseVector::create<RowVector>(
+      type, rows ? rows->countSelected() : chunk.numRows, pool);
+  const auto& layout = metadata_->layout;
+  vector_size_t inputOffset = 0;
+  vector_size_t outputOffset = 0;
+  std::vector<uint32_t> selected;
+  for (uint32_t p = 0; p < chunk.numParts && outputOffset < result->size();
+       ++p) {
+    const auto id = chunk.firstPart + p;
+    const auto count = parts_[id].count;
+    if (rows) {
+      // Resolve each selected row once for all projected columns. Parts
+      // with no matching rows need neither a row pin nor a heap pin.
+      selected.clear();
+      bits::forEachSetBit(
+          rows->allBits(),
+          inputOffset,
+          inputOffset + count,
+          [&](vector_size_t i) { selected.push_back(i - inputOffset); });
+      inputOffset += count;
+      if (selected.empty()) {
+        continue;
+      }
+    }
+    auto pin = pinPart(id);
+    auto gatherPart = [&](uint32_t n, const auto& rowAt) {
+      for (uint32_t out = 0; out < type->size(); ++out) {
+        const auto c = columns.empty() ? out : columns[out];
+        auto& output = *result->childAt(out);
+        if (output.type()->isPrimitiveType()) {
+          BOLT_DYNAMIC_SCALAR_TYPE_DISPATCH(
+              gather,
+              output.typeKind(),
+              output,
+              outputOffset,
+              n,
+              layout.columns[c],
+              rowAt);
+        } else {
+          for (uint32_t i = 0; i < n; ++i) {
+            detail::gatherNested(
+                output,
+                outputOffset + i,
+                layout.columns[c],
+                layout.childLayouts[c].get(),
+                rowAt(i),
+                pin.heapBase());
+          }
+        }
+      }
+      outputOffset += n;
+    };
+    const auto* base = pin.rows();
+    if (!rows || selected.size() == count) {
+      gatherPart(
+          count, [&](uint32_t i) { return base + i * layout.rowStride; });
+    } else {
+      gatherPart(selected.size(), [&](uint32_t i) {
+        return base + selected[i] * layout.rowStride;
+      });
+    }
+  }
+  BOLT_CHECK_EQ(outputOffset, result->size());
   return result;
 }
 

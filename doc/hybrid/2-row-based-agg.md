@@ -1,5 +1,24 @@
 # Row-based Aggregation Design
 
+## 动机和目标
+动机：
+Sort/ Agg / Join 等算子逻辑上，是按行计算的，按行计算更加cache-friendly。这个设计文档仅仅涉及 partial agg 到 final agg的重新实现。
+
+
+目前bolt agg 算子里：
+- 计算的时候，跳行计算，cache miss rate高
+- 虽然加了row-based的spill 和 shuffle，但还是有 row-row转换，还有row的
+- agg 算子的getOutput的过程不能及时销毁释放的内存，占用内存
+- 对 accumulator(agg function state) 做转换的成本
+
+目标：
+Partial Agg -> Project(Partitioning) -> Shuffle -> Final Agg 这条Pipeline上
+    - 按行计算，final agg直接按行读，按行update agg function state
+    - Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入共享同一种只读 Tuple 中间结果布局，避免行列转换或行行转换，避免序列化，直接Shuffle
+    - 降低内存，agg算子getOutput的时候，及时释放内存。
+    - Spill时，不做行列转换，直接按行Spill，按行进行merge
+
+
 ## 目标与数据流
 
 Partial Agg 继续读列。**Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入共享同一种只读 Tuple 中间结果布局**。
@@ -27,118 +46,83 @@ Shuffle Reader 和 Spill merge 又要把行还原成列，再按聚合函数多�
 本设计让分区表达式直接读 Tuple，按批移交输出，减少重复持有、行列转换和按列反复访问目标组的成本。
 哈希查找仍可能随机访问目标组，收益需要实测。
 
-## 格式选择
+## agg function state 梳理
 
-采用 DuckDB TupleData 的布局思路。ROW 的字段按固定偏移访问，ARRAY 和 MAP 在 heap 中按子列存放。
-Bolt 的变长 ARRAY 对应 DuckDB 的 LIST。针对跨块搬迁，集合内部统一使用相对偏移。
+对于没有额外内存的 accumulator 处理很简单，直接跟随
+这里的“额外内存”指 **accumulator 固定槽之外持有的内存**，包括 HashStringAllocator 分配、STL 容器的元素区以及聚合对象持有的 Vector。
+固定槽本身通过 `accumulatorFixedWidthSize()` 计入分组行；`sizeof(AccumulatorType)` 只包含容器或引用的本体，不包含其指向的数据。
+输出 Vector、解码临时区和分组键的变长内存不计入下表。
 
-| Final Agg 的访问模式 | Tuple 固定布局 | [DenseRow](../../bolt/row/dense/DenseRow.cpp#L20) |
+`T`、`K`、`V`、`C` 分别表示实际绑定的元素、键、值和比较键类型；只列源码支持的重载，不表示任意类型组合都可用。
+
+### 需要行外内存的 accumulator
+
+| 注册范围 | 函数 / 重载 | 固定槽中的状态 | 额外内存及增长方式 | 源码 |
+| --- | --- | --- | --- | --- |
+| Presto / Spark 共用 | `arbitrary` / `any_value`：VARCHAR、VARBINARY、ARRAY、MAP、ROW | `SingleValueAccumulator` | 用 HashStringAllocator 保存一个获选值的序列化内容，大小随该值变化；定长标量重载直接内联 | [ArbitraryAggregate](../../bolt/functions/prestosql/aggregates/ArbitraryAggregate.cpp) |
+| Presto / Spark 共用 | `min` / `max`：VARCHAR、VARBINARY | `SingleVarcharAccumulator` | 短字符串内联；长字符串的字节位于行外，保留当前极值及其分配容量 | [SingleVarcharAccumulator](../../bolt/functions/lib/aggregates/SingleValueAccumulator.h#L88)、[MinMaxAggregates](../../bolt/functions/prestosql/aggregates/MinMaxAggregates.cpp) |
+| Presto / Spark 共用 | `min` / `max`：ARRAY、MAP、ROW | `SingleValueAccumulator` | 保存当前极值的序列化内容，嵌套值大小决定空间 | [MinMaxAggregates](../../bolt/functions/prestosql/aggregates/MinMaxAggregates.cpp) |
+| Presto / Spark 共用 | `min(x,n)` / `max(x,n)` | `MinMaxNAccumulator<T,Compare>`：`n`、`heapValues` | `vector<T,StlAllocator<T>>` 候选堆，按实际候选数增长，逻辑上最多保留 `n` 个值；定长元素也需要行外数组 | [MinMaxNAccumulator](../../bolt/functions/prestosql/aggregates/MinMaxAggregates.cpp#L658) |
+| Presto | `min_by(v,c)` / `max_by(v,c)`：V 或 C 使用非内联状态 | value、comparison、value-null 标记；非内联字段用 `SingleValueAccumulator` | 获选 value 或 comparison 的序列化内容；两者均走内联标量特化时没有行外分配。共享 traits 未把 `int128_t` 列为内联类型，HUGEINT/长 DECIMAL 也需按实际特化判断 | [MinMaxByAggregatesBase](../../bolt/functions/lib/aggregates/MinMaxByAggregatesBase.h#L40) |
+| Spark | `min_by` / `max_by`：V 或 C 使用非内联状态 | 同一套 `MinMaxByAggregateBase` 状态 | 与 Presto 二参数实现一样按获选值分配；比较和 NULL 语义由 Spark 实现决定 | [Spark MinMaxBy](../../bolt/functions/sparksql/aggregates/MinMaxByAggregateInternal.h)、[共享状态](../../bolt/functions/lib/aggregates/MinMaxByAggregatesBase.h) |
+| Presto / Spark 共用 | `min_by(v,c,n)` / `max_by(v,c,n)` | `MinMaxByNAccumulatorTypeTraits` 选择的候选队列及 `n` | 至多 `n` 对 value/comparison 的堆；字符串特化另保存字符串内容，复杂类型特化另保存序列化值 | [MinMaxByN 状态](../../bolt/functions/prestosql/aggregates/MinMaxByAggregates.h) |
+| Presto | `first` / `last`：VARCHAR、VARBINARY、ARRAY、MAP、ROW | `optional<SingleValueAccumulator>` | 保存获选值的序列化内容；定长标量重载用 `optional<T>` 内联 | [Presto FirstLast](../../bolt/functions/prestosql/aggregates/FirstLastAggregate.cpp) |
+| Spark | `first` / `first_ignore_null` / `last` / `last_ignore_null`：VARCHAR、VARBINARY、ARRAY、MAP、ROW | `optional<SingleValueAccumulator>` | 保存获选值，区分未设置和已设置 NULL；定长标量内联，UNKNOWN 不产生非空值 payload | [Spark FirstLast](../../bolt/functions/sparksql/aggregates/FirstLastAggregate.cpp) |
+| Presto / Spark 共用 | `array_agg` / Presto 版 `collect_list` | `ArrayAccumulator`：`ValueList` | HashStringAllocator 保存累计元素及 NULL 信息；按累计元素数量和内容增长 | [ArrayAggAggregate](../../bolt/functions/prestosql/aggregates/ArrayAggAggregate.cpp) |
+| Spark | `collect_list`：定长标量 | adapter `AccumulatorType`：`vector<T,StlAllocator<T>>` | 所有非 NULL 元素的连续数组，保留重复，随元素数增长 | [TypedCollectListAggregate](../../bolt/functions/sparksql/aggregates/CollectListAggregate.cpp) |
+| Spark | `collect_list`：VARCHAR、VARBINARY、复杂类型 | adapter `AccumulatorType`：`ValueList` | 字符串通过 `appendStringView` 保存，复杂值通过序列化保存；随累计内容增长 | [CollectListAggregate](../../bolt/functions/sparksql/aggregates/CollectListAggregate.cpp) |
+| Presto / Spark 共用 | `collect_set` | `SetAccumulator<T>` 及字符串/复杂类型特化 | 去重哈希集合；字符串另存字节，复杂值另存可比较的序列化内容，随唯一值数量和内容增长 | [CollectSetAggregate](../../bolt/functions/lib/aggregates/CollectSetAggregate.h)、[ValueSet](../../bolt/functions/lib/aggregates/ValueSet.h) |
+| Presto / Spark 共用 | `set_agg` / `set_union` | 同一套 `SetAccumulator<T>` 特化 | 唯一值集合；`set_union` 将输入数组元素加入集合 | [SetAggregates](../../bolt/functions/prestosql/aggregates/SetAggregates.cpp)、[SetBaseAggregate](../../bolt/functions/lib/aggregates/SetBaseAggregate.h) |
+| Presto internal | `$internal$count_distinct` | 同一套 set 状态 | 保存精确唯一值集合；最终结果为计数不意味着 accumulator 只有一个整数 | [内部注册与实现](../../bolt/functions/prestosql/aggregates/SetAggregates.cpp) |
+| Presto / Spark 共用 | `array_addition` | `ArrayAccumulator`：数组长度、索引、初始化标记 | 真正的按位置累计值由聚合对象的 `resultVectors_` 持有，固定槽只保存索引；空间随数组长度和分组数增长 | [ArrayAdditionAggregate](../../bolt/functions/prestosql/aggregates/ArrayAdditionAggregate.cpp) |
+| Presto / Spark 共用 | `array_count` | `ArrayAccumulator`：`ValueList` 和数组索引等 | 同时涉及 `ValueList` 和聚合对象的 `aggregatedVectors_`，释放分组时还需处理对应 Vector 引用 | [ArrayCountAggregate](../../bolt/functions/prestosql/aggregates/ArrayCountAggregate.cpp) |
+| Presto / Spark 共用 | `histogram` | value → count 的 `Accumulator<T>` | 哈希表随唯一值数增长；字符串特化另持有 `Strings` | [HistogramAggregate](../../bolt/functions/prestosql/aggregates/HistogramAggregate.cpp) |
+| Presto / Spark 共用 | `map_agg` / `map_union` | `MapAccumulator<K>` 及字符串/复杂 key 特化 | key → value 位置哈希表和 `ValueList`；非内联 key 另存内容，随累计 entry 数及内容增长 | [MapAccumulator](../../bolt/functions/prestosql/aggregates/MapAccumulator.h)、[MapAggregateBase](../../bolt/functions/prestosql/aggregates/MapAggregateBase.h) |
+| Presto / Spark 共用 | `multimap_agg` | `MultiMapAccumulator<K>` | key → `ValueList` 的哈希表及每个 key 的全部 values；随键数、值数和内容增长 | [MultiMapAggAggregate](../../bolt/functions/prestosql/aggregates/MultiMapAggAggregate.cpp) |
+| Presto / Spark 共用 | `aggregate_map_sum` | `MapSumAccumulator`：`Strings`、map | 字符串 key 的存储和 key → sum 哈希表；随唯一键数及 key 长度增长 | [MapSumAggregate](../../bolt/functions/prestosql/aggregates/MapSumAggregate.cpp) |
+| Presto / Spark 共用 | `map_union_sum` | `Accumulator<K,S>` 及 StringView key 特化 | key → sum 哈希表，字符串 key 另保存内容；随唯一键数增长 | [MapUnionSumAggregate](../../bolt/functions/prestosql/aggregates/MapUnionSumAggregate.cpp) |
+| Presto / Spark 共用 | `map_union_count` | `F14FastMap<K,int64_t>` | 哈希表元素区及容量，随唯一键数增长 | [MapUnionCountAggregate](../../bolt/functions/prestosql/aggregates/MapUnionCountAggregate.cpp) |
+| Presto / Spark 共用 | `map_union_min` / `map_union_max` | `F14FastMap<K,S>` | key → 极值哈希表，随唯一键数增长 | [MapUnionMinMaxAggregates](../../bolt/functions/prestosql/aggregates/MapUnionMinMaxAggregates.cpp) |
+| Presto / Spark 共用 | `map_union_avg` | `F14FastMap<K,pair<S,int64_t>>` | key → (sum,count) 哈希表，随唯一键数增长 | [MapUnionAvgAggregate](../../bolt/functions/prestosql/aggregates/MapUnionAvgAggregate.cpp) |
+| Presto / Spark 共用 | `reduce_agg` | `ReduceAggAccumulator`，即 `SingleValueAccumulator` | lambda 的当前累计值通过序列化保存；即使 SQL 累计类型为标量，这个实现仍使用行外存储 | [ReduceAgg](../../bolt/functions/prestosql/aggregates/ReduceAgg.cpp)、[SingleValueAccumulator::write](../../bolt/functions/lib/aggregates/SingleValueAccumulator.cpp#L37) |
+| Presto / Spark 共用 | `approx_distinct` / `approx_set` / `merge(HLL)` | `HllAccumulator`：SparseHll、DenseHll、模式参数 | sparse entries、dense registers 等行外存储；随基数和精度变化，达到阈值后转 dense，并非保存全部原始值 | [ApproxDistinctAggregate](../../bolt/functions/prestosql/aggregates/ApproxDistinctAggregate.cpp) |
+| Presto / Spark 共用 | `approx_most_frequent` | `ApproxMostFrequentStreamSummary` | 容量受参数限制的摘要容器；字符串特化另持有 `Strings`，payload 随保留字符串长度变化 | [ApproxMostFrequentAggregate](../../bolt/functions/prestosql/aggregates/ApproxMostFrequentAggregate.cpp) |
+| Presto / Spark 共用 | `approx_percentile` | `KllSketchAccumulator<T>`：KLL、权重缓冲等 | KLL items/levels 和 `largeCountValues_` 等数组；由精度、输入量和权重决定空间，合并时还可能产生临时 sketch | [ApproxPercentileAggregate](../../bolt/functions/prestosql/aggregates/ApproxPercentileAggregate.h) |
+| Presto | `percentile`（Hive UDAF 实现） | `Accumulator<T>`：频次 map、`keys_`、`counts_` | 精确频次哈希表及排序缓存，随唯一值数增长；缓存含普通 STL 分配。Presto 入口在 `kSparkCompatible` 为 true 时跳过此函数 | [HiveUDAFPercentileAggregate](../../bolt/functions/prestosql/aggregates/HiveUDAFPercentileAggregate.cpp) |
+| Spark | `percentile` | `Accumulator<T>`：频次 map、`keys_`、`counts_`、decimal scale | 精确频次表和普通 STL 排序缓存，随唯一值数增长；decimal 同样需要行外存储 | [PercentileAggregate](../../bolt/functions/sparksql/aggregates/PercentileAggregate.h) |
+| Spark | `percentile_approx` | `GKAccumulator<T>`：accuracy、GKSummary | summary 的样本和压缩缓冲；随精度和输入量变化，包含行外存储，源码声明 `accumulatorUsesExternalMemory()` | [PercentileApproxAggregate](../../bolt/functions/sparksql/aggregates/PercentileApproxAggregate.h) |
+| Spark | `mode` | adapter 频次 map；复杂类型用 `ComplexTypeAccumulator` | value → frequency 哈希表；字符串保存字节，复杂值用 `AddressableNonNullValueList` 保存序列化内容；随唯一值数和内容增长 | [ModeAggregate](../../bolt/functions/sparksql/aggregates/ModeAggregate.cpp) |
+| Spark | `bloom_filter_agg` | `BloomFilterAccumulator`：`BloomFilter<StlAllocator<uint64_t>>` | 位数组位于行外，初始化容量由函数参数及配置决定；有界容量仍属于额外内存 | [BloomFilterAggAggregate](../../bolt/functions/sparksql/aggregates/BloomFilterAggAggregate.cpp) |
+| Presto / Spark 共用 | `bit_days_or` | adapter `AccumulatorType`：`vector<int64_t,StlAllocator<int64_t>>` | 按位置 OR 的数组内容位于行外，随需要保留的数组长度增长 | [BitDaysOrAggregate](../../bolt/functions/lib/aggregates/BitDaysOrAggregate.cpp) |
+
+### 不需要 accumulator 行外内存的对照
+
+| 函数 / 重载 | 固定槽中的状态 | 说明 |
 | --- | --- | --- |
-| avg 读取 sum、count | 两次定宽读取，无需 heap | 解析 ROW 标记及变长整数 |
-| min_by(V, C) 先读比较键 C | 直接定位 C，胜出后才访问 V 的内容 | V 在前且变长时，需先解析其边界 |
-| collect_set 遍历 BIGINT 数组 | 连续定宽元素，可批量处理 | 逐个解析可空变长整数 |
-| 小整数、稀疏或大量 NULL 的数据 | 保留定宽槽，可能多传输数据 | 编码紧凑，可能节省网络带宽 |
+| `sum`、`avg`：整数、浮点、DECIMAL | 标量和、`SumCount<double>`、`LongDecimalWithOverflowState` 或 Spark `DecimalSum` | decimal 的 sum/count/overflow 也内联；Presto 导出 VARBINARY 或 Spark 导出 ROW 会分配输出空间，但不因此成为变长 accumulator，见 [DecimalAggregate](../../bolt/functions/lib/aggregates/DecimalAggregate.h)、[Spark DecimalSum](../../bolt/functions/sparksql/aggregates/DecimalSumAggregate.h) |
+| `count`、`count_if`、`non_null_count`、`checksum`、`bool_and` / `every` / `bool_or`、`bitwise_and_agg` / `bitwise_or_agg` / `bitwise_xor_agg`、Spark `bit_xor`、`max_data_size_for_stats` / `sum_data_size_for_stats` | 一个计数、布尔值、整数或 hash 累计值 | 中间或最终结果的 Vector 分配不属于 accumulator 内存；名字以对应注册入口为准 |
+| `variance` / `var_pop` / `var_samp`、`std` / `stddev` / `stddev_pop` / `stddev_samp`、`skewness` / `kurtosis`、`covar_pop` / `covar_samp`、`corr`、`regr_intercept` / `regr_slope` / `regr_count` / `regr_avgy` / `regr_avgx` / `regr_sxy` / `regr_sxx` / `regr_syy` / `regr_r2`、Spark `regr_replacement`、`entropy`、`geometric_mean` | count、mean、moment、sum 等定长数值结构 | 多字段 intermediate ROW 不意味着 accumulator 需要 heap |
+| `arbitrary` / `any_value`、`min` / `max`、`first` / `last` 及 Spark ignore-null 变体的内联标量重载；二参数 `min_by` / `max_by` 的 V、C 均内联重载 | `T`、`optional<T>` 或 value + comparison + NULL 标记 | 必须根据实际 C++ 特化判断；不能只按 SQL 类型是否定长判断，尤其是共享 min/max-by 的 `int128_t` |
+| Spark `bitmap_construct_agg` / `bitmap_or_agg` | `BitmapAccumulator` 内联 `uint8_t[4096]` | 每组固定槽较大，但没有单独 heap；`isFixedSize()` 为 true，见 [BitmapUtil](../../bolt/functions/sparksql/aggregates/BitmapUtil.h) |
 
-默认 Shuffle 传输 Tuple 的块切片，可叠加块压缩。DenseRow 保留为带宽敏感场景的对照方案。
-现有 [DenseRow API](../../bolt/row/dense/DenseRow.h) 批量还原 RowVector，若要直接计算，仍需另写流式 reader。
-本设计不假设任一格式的端到端性能总是更好。
+### 对输出与释放的约束
+
+`isFixedSize()` 是实现声明，不能代替对真实存储的审计。当前 Presto 非数值 `first/last` 和 `map_union_count/avg/min/max` 未覆盖基类默认的 true，却持有上表中的行外数据。
+反过来，共享二参数 `min_by/max_by` 总是返回 false，但 V、C 都走内联特化时没有额外 payload。
+`accumulatorUsesExternalMemory()` 则描述是否使用 Bolt 管理之外的内存，与是否存在行外内存是两个维度，见 [Aggregate 契约](../../bolt/exec/Aggregate.h#L80)。
+
+因此 Tuple 导出要按实际重载确定布局：单值状态导出获选值；list、set、map 导出逻辑元素；sketch 使用对应的导出与 merge 契约。
+C++ 容器本体、allocator 和指针不能直接作为跨进程中间结果。固定大小的状态也只有在布局和生命周期兼容时才能复用。
+
+当前未 spill 的普通分组输出在 [GroupingSet::getOutput](../../bolt/exec/GroupingSet.cpp#L785) 中按批 `listRows`、提取结果，未逐批删除已输出行；直到下一次取数发现没有 group，才 `table_->clear()`。
+新路径要在一批 Tuple 已拥有所需数据、下游不再依赖原 accumulator 后销毁对应状态；单纯前移 cursor 不会释放 `ValueList`、哈希表或外部 Vector。
+还需区分释放变长状态、复用固定行槽和归还整块内存：[RowContainer::eraseRows](../../bolt/exec/RowContainer.cpp#L629) 释放变长字段和聚合状态，将固定行槽加入 free list；[clear](../../bolt/exec/RowContainer.cpp#L1618) 才清理整个行存储。
+按批销毁是降低输出期内存的必要步骤，但共享 allocator、块内其他活跃行和下游引用都会影响实际可归还的字节数。
 
 ## 合并契约
 
-规划时按实际绑定的聚合函数、重载和执行阶段确定 intermediate type。即使原始输入是标量，Final 输入也可能是 ROW。
-各方共享字段顺序、类型、可空性和布局版本。以下为典型重载，Decimal 等其他重载单独绑定。
 
-| 聚合 | 中间值 | 合并操作 |
-| --- | --- | --- |
-| sum(BIGINT)、count | BIGINT | 合并部分和或计数，count 不能对中间行重新计数 |
-| [avg(DOUBLE)](../../bolt/functions/prestosql/aggregates/AverageAggregate.cpp#L52) | ROW(DOUBLE, BIGINT) | 累加 sum、count，仅在最终输出时相除 |
-| [variance](../../bolt/functions/prestosql/aggregates/VarianceAggregates.cpp#L566) | ROW(BIGINT, DOUBLE, DOUBLE) | 复用 count、mean、m2 的分组合并公式 |
-| [min_by / max_by](../../bolt/functions/prestosql/aggregates/MinMaxByAggregateRegistration.h#L139) | ROW(V, C) | 先比较 C，必要时保留 V 及其 NULL 状态 |
-| array_agg、set_agg | ARRAY(T) | 按函数语义追加或去重 |
-| map_agg、map_union_sum | MAP(K,V) | 按键合并，沿用原函数的重复键和 NULL 规则 |
-| approx_percentile | 包含数组的 ROW | 读取 sketch 的参数和子数组，调用专用 merge |
-
-可变 accumulator 由聚合函数管理，可能持有 allocator、哈希表、指针或外部向量。
-导出时按函数的 intermediate 语义写入 Tuple。只有物理布局、初始化标记、NULL 语义及生命周期均兼容时才能复用已有槽。
-禁止直接传输 C++ 容器、运行时地址或哈希链。单独的 VARBINARY sketch 仍由对应函数解释。
-
-## Row Block 和 Heap Block
-
-沿用 [Tuple 的分组布局、单行单 heap 约束及块管理](1-tuple.md)。
-以下布局对应 [TupleLayout](../../bolt/tuple/TupleLayout.h) 的 `TupleComplexFormat::kNormal`，聚合算子接入按后文分阶段实施。
-
-| 字段 | Row Block 中的表示 | Heap Block 中的表示 |
-| --- | --- | --- |
-| 定长标量 | 原生定宽槽 | 无 |
-| VARCHAR / VARBINARY | StringView，短值内联 | 长值的字节 |
-| ROW / STRUCT | 递归内联子布局，保留父级 NULL 位 | 子字段引用的变长数据 |
-| ARRAY / MAP | 8 B HeapRef | 一个自包含的集合 payload |
-
-例如同一组同时计算 avg、min_by(VARCHAR, BIGINT) 和 array_agg(BIGINT)，逻辑布局如下。
-字段的实际顺序、NULL 位和 padding 由 TupleLayout 决定。
-
-```text
-Row Block                                    Heap Block 中该行的连续切片
-┌────────────────────────────────┐           ┌───────────────────────────┐
-│ key / NULL bits / rowHeapSize  │           │                           │
-│ avg     {sum:f64, count:i64}   │           │                           │
-│ min_by  {V:StringView, C:i64} ─┼──────────►│ V 的长字符串字节          │
-│ array_agg  HeapRef ────────────┼──────────►│ count | flags | bitmap?   │
-└────────────────────────────────┘           │ BIGINT[count]             │
-                                             └───────────────────────────┘
-```
-
-### ROW 与空值
-
-递归创建子布局，子字段相对父槽定位。JIT 将路径上的偏移相加并预绑定各级 NULL 位。
-父 ROW 为 NULL 时跳过所有子字段，包括写出、校验引用和重定位。父 ROW 非空且所有子字段为空是另一种合法值。
-纯定长 ROW 不占 heap。子布局共享物理行的 heap 和 rowHeapSize，不另建 part 或独立行头。
-
-### 引用与地址基准
-
-```cpp
-struct HeapRef {
-  uint32_t offset;
-  uint32_t size;
-};
-```
-
-| 位置 | 偏移基准 | 搬迁规则 |
-| --- | --- | --- |
-| 运行时 Row Block 内的 HeapRef | 当前物理 Segment 的 heap block 首地址 | 重新 pin 只更新 View 的 base，重排到新块时改写 offset |
-| 文件或网络中的 HeapRef | 当前 part 的 heap 切片首地址 | 写出减去 heapBlockOffset，读入加上目标切片的 heapBlockOffset |
-| 集合内部的子区段 | 所属集合节点起点 | 整个 payload 复制时保持不变 |
-| 字符串或变长元素的 offsets 数组 | 当前子列的数据区起点 | 整个子列复制时保持不变 |
-
-Row Block 及其内联 ROW 中的 StringView 继续使用 [现有重定位流程](1-tuple.md#重新-pin-与-unswizzling)。
-跨进程传输时也转换为 part 内偏移。集合内部不放原生指针，重新 pin 无需逐元素修复。
-运行时读取 HeapRef 使用 `heapBase + ref.offset`，不可再次叠加 part 偏移。
-
-### ARRAY 与 MAP 的集合布局
-
-每个非空集合节点以两个 uint32_t 表示 count 和 flags。NULL 由父级标记，无 payload。
-空集合有合法头部且 count 为 0。子列继承元素数，布局按 schema 确定，flags 或子列头标明是否存在 NULL 位图。
-位图占 ⌈N / 8⌉ 字节。下图中 N 为当前子列的位置数。
-
-```text
-ARRAY(BIGINT)       [count | flags] [bitmap? | padding? | int64[N]]
-ARRAY(VARCHAR)      [count | flags] [bitmap? | offsets[N+1] | bytes]
-ARRAY(ROW(id,name)) [count | flags] [row bitmap? | child section offsets]
-                                    [id column] [name column]
-MAP(K,V)            [count | flags | valueSectionOffset] [keys] [values]
-```
-
-- 定长子列保留 NULL 对应的槽，按下标直接访问。只有实际地址满足对齐和类型访问要求时才提供连续 typed span，否则使用安全的 unaligned load。
-- 变长子列的 offsets 为单调非降的 uint32_t，首项为 0，末项等于数据区长度。NULL 和空值可共享相同的起止偏移，由位图区分。例如三个字符串 hello、abc、banana 的 offsets 为 [0, 5, 8, 14]。
-- ARRAY 内的 ROW 按子字段分列。每列保留 N 个位置，父 ROW 为 NULL 时不读取对应子值。子区段表记录各列起点和末尾，按字段序号直接定位。
-- MAP 的 keys 和 values 共用 N，按相同下标配对。valueSectionOffset 定位 values，keys 从头部之后开始。键约束、比较和相等语义遵循对应聚合实现。
-- 子列本身为 ARRAY 或 MAP 时，用 offsets[N+1] 划分各元素的自包含集合节点，再递归应用上述规则。集合内部的字符串统一使用 offsets 和字节区。
-
-每个物理 Segment 内一行只属于一个 TupleChunkPart，整行行外数据连续且不跨 heap block。
-先用宽整数计算整行大小，计入头部、位图、偏移表及 padding。普通块不足时换块，超出标准块的行申请独占大块。
-超出 32 位表示范围或分配上限时显式报错，禁止截断、拆行或在已发布部分结果后重新执行整批输入。
-
-## 执行路径与 API
+## 执行路径
 
 ### 启用条件
 

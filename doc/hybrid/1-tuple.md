@@ -1,25 +1,32 @@
 bolt::Tuple: 新的行数据结构
 
+## 动机和设计思路
+
 动机：
 Sort/Agg/Join/Windows等算子，逻辑上就是基于行的，按行计算是更cache-friendly
-- 当前RowContainer实现里有如下问题：
-  - 不方便支持免序列化的spill和partitioning
-  - memory layout对计算不是cache-friendly
+当前RowContainer实现里有如下等等问题：
+  - memory layout对计算不是cache-friendly，计算的时候，value/null flag的远离，有cache miss
+  - 因为内存分配到原因，不能及时删除Row，数据在内存中堆积不能及时删除。
+  - Spill / Partitioning 有序列化成本
+  - 复杂类型被序列化成二进制，不能直接用来计算
   - 使用了 HashStringAllocator，但是HashStringAllocator性能不好
 
-- 计算的时候，更加 Cache-friendly，避免value/null flag的远离。
-- 比如parital agg -> partitioning(project)时的复制可以避免，降低peak memory.
-- 避免算子之间的行列转换，避免partitioning/shuffle的序列化
 
-设计实现原则：
+新的设计思路：
 - 适配现在 Buffer Manager的实现，避免现在bolt中低效的Spill
-- 能及时删除行，降低内存使用
-- partitioning/shuffle 不做序列化，
+- 能及时删除行，降低内存使用，避免数据双份堆积
+- partitioning/shuffle 可以不做序列化。
+- 支持多种方式编码复杂类型，可以直接基于行用来计算，比如Agg里基于行进行计算。也可以复用DenseRow逻辑用来shuffle不做计算的payload
 
 ## Tuple Memory Layout Design
-要点：
-- null bits 与value尽量近，或者编码进Accumulator
-- keys 和 payload 物理上可以分离，也可以物理上连接在一起。可以根据算子来选择。
+
+Memory Layout调整是为了解决前面提到的问题
+- 1. cache-friendly问题：
+  - null bits 与value尽量近，或者编码进Accumulator
+  - keys 和 payload 物理上可以分离，也可以物理上连接在一起。可以根据算子来选择。
+- 2. 复杂类型可以直接计算，支持Agg 的计算，或者压缩编码payload
+- 3. 可以直接shuffle无需序列化
+- 4. 保证row的数据在同一个 row block 和 heap block 内存块之内，方便算子剔除不需要的row数据。
 
 Memory Layout:
 ```text
@@ -64,7 +71,7 @@ nullBitOffset(column) = group.nullByteOffset * 8 + i
 按组取整、keys 与 payload 独立分组可能增加 null bytes 总数；
 padding 复用可以抵消部分开销，但不保证新布局一定比旧布局小。
 
-### 距离定义
+#### 距离定义
 
 采用 null byte 到字段**起始 byte**的绝对距离，各字段等权：
 
@@ -81,13 +88,13 @@ D(b) = sum(abs(b - offset[i])), 0 <= i < groupFieldCount
 这里没有采用“到字段所占字节区间的最近距离”。两种定义对较大字段可能产生不同结果，
 实现和测试应统一使用上述起始 byte 定义。
 
-### 布局算法
+#### 布局算法
 
 布局在 TupleLayout 构造时计算，运行时通过预先生成的 offset / mask 访问字段。
 按物理顺序处理各组，使用该组实际起始 offset 进行计算。
 以下算法求每组在给定起始位置下的最优位置，不承诺整行布局的全局最优。
 
-#### 1. 计算不含本组 null byte 的基准布局
+##### 1. 计算不含本组 null byte 的基准布局
 
 使用原有字段顺序、宽度和 alignment，计算字段 offset 以及可复用的 padding 区间。
 
@@ -99,7 +106,7 @@ padding 必须由 TupleLayout 统一管理：
 - 末尾 row alignment padding 仅在确定最终行尾后评估，不应在布局未完成时假定可用。
 - 已分配给控制信息的 byte 不再是可用 padding。
 
-#### 2. 优先复用可用 padding
+##### 2. 优先复用可用 padding
 
 如果该组存在可用 padding，在这些区间内选择使 `D(b)` 最小的 byte。
 距离相同则选择较小的 byte offset，保证布局确定性。
@@ -107,7 +114,7 @@ padding 必须由 TupleLayout 统一管理：
 此时字段 offset 不变，也不增加空间。对于固定字段 offset，绝对距离和在中位数区间达到最小；
 可以利用这一性质选择每个 padding 区间的候选点，无需逐 byte 扫描整个区间。
 
-#### 3. 没有可用 padding 时插入 null byte
+##### 3. 没有可用 padding 时插入 null byte
 
 对于 `m` 个字段，枚举组首、字段之间和组尾的 `m + 1` 个插入边界，最多 9 个：
 
@@ -123,7 +130,7 @@ padding 必须由 TupleLayout 统一管理：
 不能直接使用插入前字段 offset 的中位数决定位置：
 中位数结论要求字段位置固定，而插入 byte 可能移动后续字段。
 
-#### 示例：8 个紧凑排列的 8-byte 字段
+##### 示例：8 个紧凑排列的 8-byte 字段
 
 ```text
 插入前：
@@ -155,7 +162,6 @@ offset      0   8  16  24  32  33  41  49  57
 
 #### 与 DuckDB TupleData 的设计差异
 
-对照 DuckDB `dd6785a4687`。Bolt 的变长 ARRAY 对应 DuckDB 的 LIST，DuckDB 的 ARRAY 则有固定基数。
 两者都将 STRUCT 的固定部分递归内联，将列表内容写入 heap，并在列表内部按 STRUCT 的子字段分列。
 下面按后文订单示例列出物理编码的差异。
 
@@ -170,16 +176,11 @@ offset      0   8  16  24  32  33  41  49  57
 | 嵌套集合，如 ARRAY(ARRAY(T)) | 每个子列表保留 64 位元素数槽，将子元素合并后递归编码 | 用 N+1 个字节偏移划分独立子节点，各自保存头部及子列 | 可单独定位和复制某个子集合，许多短列表会重复存储头部 |
 | heap 块换址后重新 pin | 修复行内 LIST / ARRAY 入口指针，递归处理内联 STRUCT 中的引用 | HeapRef 偏移保持不变，视图改用新的 heapBase，行内非内联 StringView 仍需修复 | 两者均无需逐个修复集合内部元素。Bolt 省去集合入口的指针写回 |
 
-以订单的 `shipping.tags = ["CN", NULL, "", "VIP"]` 为例，只计算 heap 中的集合节点。
-DuckDB 需要 8 B 元素数、1 B 有效位图、16 B 长度表和 5 B 字符串，共 **30 B**。
-Bolt 需要 8 B 头部、1 B NULL 位图、20 B 偏移表和 5 B 字符串，共 **34 B**。
-多出的 4 B 让读者可以直接定位 VIP。顺序扫描时，两种格式都只需遍历一次。
+`HeapRef` 本质上也可以看作是指针，只不过在复用了32位用来记录size。
 
-以下源码位置相对 DuckDB 的 `src/common/` 目录。
-
-- `types/row/tuple_data_layout.cpp:54–108` 定义行内有效位图、STRUCT 子布局和字段槽宽。
-- `types/row/tuple_data_scatter_gather.cpp:55–70, 931–974, 1031–1214` 分别处理集合内字符串、LIST 入口、子列和嵌套集合。
-- `types.cpp:1940–1975` 定义 MAP 的键值 STRUCT，`types/row/tuple_data_allocator.cpp:654–688` 处理集合入口和 STRUCT 的指针重定位。
+小结一下与duckdb的核心差别:
+- 在于 offsets 比 lens 更容易随机定位，不需要线性扫描，方便计算。
+- 对于复杂类型，不用指针而是`HeapRef`，本质上也可以看作是指针，只不过复用了无效的高32位，用来记录size。
 
 #### Row Block 中的固定槽
 
@@ -409,7 +410,7 @@ bolt::tuple::TupleChunkPart 对应duckdb::TupleDataChunkPart
 
 算子决定何时追加、扫描和释放数据，TupleSegment 管理逻辑块，读写批次持有访问期间所需的 pin。
 
-## Tuple 的 heap 分配与地址重定位（unswizzling）
+## Tuple的内存分配与地址重定位（unswizzling）
 
 ### 设计决策
 

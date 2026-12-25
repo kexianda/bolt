@@ -18,14 +18,12 @@
 
 #include "bolt/tuple/TupleComplex.h"
 
-#include <algorithm>
 #include <fstream>
 
 namespace bytedance::bolt::tuple {
 namespace {
 
-constexpr uint64_t kMagicVersion = 0x3153454c50555442; // BTUPLES1
-constexpr uint64_t kExtendedVersion = 0x3253454c50555442; // BTUPLES2
+constexpr uint64_t kMagicVersion = 0x1812251605080001;
 constexpr uint8_t kLogicalType = 0xff; // Outside the TypeKind range.
 
 template <typename T>
@@ -91,11 +89,10 @@ void writeType(std::ostream& out, const Type& type) {
   }
 }
 
-TypePtr
-readType(std::istream& in, uint64_t end, bool extended, uint32_t depth) {
+TypePtr readType(std::istream& in, uint64_t end, uint32_t depth) {
   BOLT_USER_CHECK_LE(depth, 64, "Tuple nesting too deep");
   const auto tag = get<uint8_t>(in);
-  if (extended && tag == kLogicalType) {
+  if (tag == kLogicalType) {
     const auto name = readName(in, end);
     if (isDecimalName(name)) {
       const auto precision = get<uint8_t>(in);
@@ -110,40 +107,31 @@ readType(std::istream& in, uint64_t end, bool extended, uint32_t depth) {
     return type;
   }
   const auto kind = static_cast<TypeKind>(tag);
-  if (extended) {
-    if (kind == TypeKind::ARRAY) {
-      return ARRAY(readType(in, end, true, depth + 1));
-    }
-    if (kind == TypeKind::MAP) {
-      auto key = readType(in, end, true, depth + 1);
-      return MAP(std::move(key), readType(in, end, true, depth + 1));
-    }
-    if (kind == TypeKind::ROW) {
-      std::vector<std::string> names;
-      std::vector<TypePtr> types;
-      for (auto n = get<uint32_t>(in); n; --n) {
-        names.push_back(readName(in, end));
-        types.push_back(readType(in, end, true, depth + 1));
-      }
-      return ROW(std::move(names), std::move(types));
-    }
+  if (kind == TypeKind::ARRAY) {
+    return ARRAY(readType(in, end, depth + 1));
   }
-  BOLT_USER_CHECK_LE(
-      static_cast<uint8_t>(kind), static_cast<uint8_t>(TypeKind::HUGEINT));
+  if (kind == TypeKind::MAP) {
+    auto key = readType(in, end, depth + 1);
+    return MAP(std::move(key), readType(in, end, depth + 1));
+  }
+  if (kind == TypeKind::ROW) {
+    std::vector<std::string> names;
+    std::vector<TypePtr> types;
+    for (auto n = get<uint32_t>(in); n; --n) {
+      names.push_back(readName(in, end));
+      types.push_back(readType(in, end, depth + 1));
+    }
+    return ROW(std::move(names), std::move(types));
+  }
+  BOLT_USER_CHECK_LE(tag, static_cast<uint8_t>(TypeKind::HUGEINT));
   return createScalarType(kind);
 }
 
 void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
   const uint64_t start = out.tellp();
   const auto& meta = *footer.metadata;
-  const bool extended = meta.layout.hasComplex ||
-      std::any_of(meta.type->children().begin(),
-                  meta.type->children().end(),
-                  [](const TypePtr& type) { return isLogicalType(*type); });
-  put(out, extended ? kExtendedVersion : kMagicVersion);
-  if (extended) {
-    put<uint8_t>(out, static_cast<uint8_t>(meta.layout.complexFormat));
-  }
+  put(out, kMagicVersion);
+  put<uint8_t>(out, static_cast<uint8_t>(meta.layout.complexFormat));
   const auto& options = meta.options;
   put(out, meta.layout.rowStride);
   put(out, options.numKeys);
@@ -187,13 +175,9 @@ void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
 TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
   TuplesFileFooter footer;
   const auto version = get<uint64_t>(in);
-  BOLT_USER_CHECK(
-      version == kMagicVersion || version == kExtendedVersion,
-      "Unsupported TuplesFile");
+  BOLT_USER_CHECK_EQ(version, kMagicVersion, "Unsupported TuplesFile");
   TupleOptions options;
-  if (version == kExtendedVersion) {
-    options.complexFormat = static_cast<TupleComplexFormat>(get<uint8_t>(in));
-  }
+  options.complexFormat = static_cast<TupleComplexFormat>(get<uint8_t>(in));
   const auto stride = get<uint32_t>(in);
   options.numKeys = get<uint32_t>(in);
   options.hasProbedFlag = get<uint8_t>(in);
@@ -202,7 +186,7 @@ TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
   std::vector<TypePtr> types;
   const auto columns = get<uint32_t>(in);
   for (uint32_t i = 0; i < columns; ++i) {
-    types.push_back(readType(in, end, version == kExtendedVersion, 1));
+    types.push_back(readType(in, end, 1));
     options.nullable.push_back(get<uint8_t>(in));
     names.push_back(readName(in, end));
   }
@@ -312,7 +296,10 @@ void convertPart(
         layout, *meta.type, rows, [&](const Type& type, char* value) {
           if (!type.isPrimitiveType()) {
             auto ref = folly::loadUnaligned<HeapRef>(value);
-            BOLT_USER_CHECK_GE(ref.size, 8);
+            BOLT_USER_CHECK_GE(
+                ref.size,
+                type.isArray() ? detail::kArrayHeaderSize
+                               : detail::kMapHeaderSize);
             BOLT_USER_CHECK_LE(ref.size, part.heapSize - cursor);
             BOLT_USER_CHECK_EQ(
                 ref.offset,

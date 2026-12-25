@@ -195,22 +195,29 @@ void writeCollection(
   const auto* base = input.base()->as<ArrayVectorBase>();
   const auto row = input.index(index);
   const auto n = base->sizeAt(row);
+  BOLT_USER_CHECK_GE(n, 0, "Negative tuple collection size");
   const auto offset = n ? base->offsetAt(row) : 0;
-  const auto start = heap.reserve(base->type()->isMap() ? 12 : 8);
-  heap.put(start, n);
-  uint32_t flags = 0;
-  for (uint32_t c = 0; c < nested.columns.size(); ++c) {
-    if (c == 1) {
-      heap.put(start + 8, heap.position - start);
-    }
-    flags |= writeColumn(
-                 *base->type()->childAt(c),
-                 {nested.columns[c], offset, n},
-                 nested.children[c],
-                 heap)
-        << c;
+  auto writeChild = [&](uint32_t c) {
+    return writeColumn(
+        *base->type()->childAt(c),
+        {nested.columns[c], offset, n},
+        nested.children[c],
+        heap);
+  };
+  if (base->type()->isArray()) {
+    const auto start = heap.reserve(kArrayHeaderSize);
+    const auto hasNulls = writeChild(0);
+    heap.put(start, uint32_t(n) | (hasNulls ? kArrayHasNulls : 0));
+    return;
   }
-  heap.put(start + 4, flags);
+  BOLT_USER_CHECK_LE(
+      uint32_t(n), kMapCountMask, "Tuple map exceeds the 30-bit entry count");
+  const auto start = heap.reserve(kMapHeaderSize);
+  const auto keyFlags = writeChild(0);
+  heap.put(start + 4, heap.position - start);
+  const auto valueFlags = writeChild(1);
+  const auto flags = keyFlags | (valueFlags << 1);
+  heap.put(start, uint32_t(n) | (flags << kMapCountBits));
 }
 
 template <TypeKind Kind>
@@ -304,17 +311,21 @@ TupleColumnView TupleColumnView::fromCollection(
     uint32_t column) {
   BOLT_USER_CHECK(type.isArray() || type.isMap());
   BOLT_USER_CHECK_LT(column, type.size());
-  const auto count = readWord(bytes);
-  BOLT_USER_CHECK_LE(count, INT32_MAX);
-  const auto flags = readWord(bytes);
-  BOLT_USER_CHECK_LE(flags, type.isMap() ? 3 : 1);
-  if (type.isMap()) {
-    const auto split = readWord(bytes);
-    BOLT_USER_CHECK_GE(split, 12);
-    auto keys = take(bytes, split - 12);
-    if (!column) {
-      bytes = keys;
-    }
+  const auto header = readWord(bytes);
+  if (type.isArray()) {
+    return TupleColumnView(
+        type.childAt(0),
+        bytes,
+        header & ~detail::kArrayHasNulls,
+        (header & detail::kArrayHasNulls) != 0);
+  }
+  const auto count = header & detail::kMapCountMask;
+  const auto flags = header >> detail::kMapCountBits;
+  const auto split = readWord(bytes);
+  BOLT_USER_CHECK_GE(split, detail::kMapHeaderSize);
+  auto keys = take(bytes, split - detail::kMapHeaderSize);
+  if (!column) {
+    bytes = keys;
   }
   return TupleColumnView(
       type.childAt(column), bytes, count, (flags >> column) & 1);

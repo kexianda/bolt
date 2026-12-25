@@ -177,7 +177,7 @@ if (!row.isNullAt(avgField)) {
 
 1. **封存**。按批将聚合状态导出为 intermediate 字段。固定状态可在布局兼容时复用。若复用不可变 key 块，变长 payload 放入独立 TupleSegment，两个 Segment 按逻辑行号对应，part 边界可不同。若共用 Segment，则将 key 与状态按整行重排。禁止给相同行范围追加第二个 part 引用另一块 heap。
 2. **分区**。分区表达式直接读取 key。按分区重排行时同步移动 key 和 payload，重写顶层引用。连续切片满足输出布局时可直接移交。分区复制、导出变长状态和地址转换仍有成本。
-3. **传输**。扩展 [TuplesFile](../../bolt/tuple/TuplesFile.cpp) 的版本及 footer，记录递归类型、可空性、布局选项、各 Segment 的块与 part 映射。读取时重建并验证布局和逻辑行数。旧版 BTUPLES1 继续按原格式读取，未知版本拒绝。进程地址不写入文件。
+3. **传输**。统一使用 [TuplesFile](../../bolt/tuple/TuplesFile.cpp) 的当前格式，在 footer 中记录递归类型、可空性、布局选项、各 Segment 的块与 part 映射。读取时重建并验证布局和逻辑行数。进程地址不写入文件。
 4. **读回**。发布 View 前检查 part 范围、rowHeapSize、引用是否落在本行切片内、集合长度、子区段边界及偏移单调性。所有长度运算检查溢出。格式不合法时拒绝读入。
 5. **Spill**。按 key 排序，分批生成有序 Tuple run。跨 run 的相同 key 用同一套 intermediate merge 合并。仅由本地 BufferManager 驱逐并重新 pin 的块沿用本地地址修复流程。
 6. **内存仲裁**。输出 cursor 记录已消费的逻辑行。写入完成且读者释放 View 后解除对应 pin。只有 writer、下游及后续 part 均不再引用时才能释放逻辑块。仲裁时优先释放已消费块，再按批 spill，保留当前批所需的 pin 和写出空间。

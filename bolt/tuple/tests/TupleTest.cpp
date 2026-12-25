@@ -20,6 +20,7 @@
 #include "bolt/common/memory/bm/file/tests/FileSegmentAllocatorTestUtil.h"
 #include "bolt/common/memory/bm/io/DiskIoScheduler.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
+#include "bolt/type/HugeInt.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
 
 #ifdef BOLT_TUPLE_TEST_PRESTO_TYPES
@@ -105,6 +106,131 @@ class TupleTest : public testing::TestWithParam<TupleWriteMode>,
     return makeRowVector(
         {"order_id", "shipping", "items", "fees", "payments"},
         {makeFlatVector<int64_t>({1001}), shipping, items, fees, payments});
+  }
+
+  ArrayVectorPtr shipments() {
+    auto attributes = makeMapVector(
+        {0, 3, 5, 5},
+        makeFlatVector<std::string>(
+            {"color", "size", "description", "color", "size"}),
+        makeArrayVectorFromJson<std::string>({
+            R"(["red","blue",null])",
+            R"(["XL","XXL"])",
+            R"(["This is a very long product description","",null])",
+            "[]",
+            "null",
+        }),
+        {2});
+    auto items = makeRowVector(
+        {"sku", "qty", "price", "attributes"},
+        {makeNullableFlatVector<std::string>(
+             {"A12", "B7", std::nullopt, std::nullopt}),
+         makeNullableFlatVector<int32_t>({2, 1, std::nullopt, std::nullopt}),
+         makeNullableFlatVector<int64_t>(
+             {1999, 9950, std::nullopt, std::nullopt}, DECIMAL(18, 2)),
+         attributes},
+        [](auto i) { return i == 2; });
+    // The first three packages contain three items, an empty list and a
+    // null list. The fourth contains a non-null item with an empty map.
+    auto packages = makeMapVector(
+        {0, 3, 4, 4, 4},
+        makeFlatVector<std::string>(
+            {"package_001", "package_002", "package_003", "package_004"}),
+        makeArrayVector({0, 3, 3, 3}, items, {2}),
+        {2, 4});
+    auto warehouses = makeRowVector(
+        {"warehouse", "packages"},
+        {makeNullableFlatVector<std::string>(
+             {"Shanghai Warehouse No.1",
+              "Beijing",
+              std::nullopt,
+              "Guangzhou",
+              std::nullopt}),
+         packages},
+        [](auto i) { return i == 2; });
+    return makeArrayVector({0, 3, 5, 5}, warehouses, {3});
+  }
+
+  MapVectorPtr priceHistory() {
+    // Unscaled DECIMAL(38, 6) values, including both signs beyond int64_t.
+    auto prices = makeNullableFlatVector<int128_t>(
+        {19990000,
+         18880000,
+         17770000,
+         std::nullopt,
+         15550000,
+         HugeInt::parse("12345678901234567890123456"),
+         -HugeInt::parse("98765432109876543210654321"),
+         1,
+         std::nullopt,
+         std::nullopt,
+         std::nullopt},
+        DECIMAL(38, 6));
+    auto byDate = makeMapVector(
+        {0, 4, 5, 5, 5},
+        makeFlatVector<int64_t>(
+            {20250101,
+             20250102,
+             20250103,
+             20250104,
+             20250201,
+             20250101,
+             20250102}),
+        makeArrayVector({0, 3, 5, 5, 5, 9, 11}, prices, {3}),
+        {3});
+    return makeMapVector(
+        {0, 4, 5, 5},
+        makeFlatVector<std::string>({"A12", "B7", "C8", "D9", "A12"}),
+        byDate,
+        {3});
+  }
+
+  RowVectorPtr deepOrders() {
+    auto customer = makeRowVector(
+        {"name", "address", "tags"},
+        {makeNullableFlatVector<std::string>(
+             {"Alice", std::nullopt, std::nullopt, std::nullopt}),
+         makeFlatVector<std::string>(
+             {"Caobao Road, Caohejing, Shanghai", "", "", ""}),
+         makeArrayVectorFromJson<std::string>(
+             {R"(["VIP",null,"","New Customer"])", "[]", "null", "null"})},
+        [](auto i) { return i >= 2; });
+    auto categories = makeNestedArrayVectorFromJson<std::string>({
+        R"([["Electronics","Mobile Phone","Android"],["Clothing",null,"","Winter"],
+            [],null,["This is a very long category description"]])",
+        R"([[null,null],[""],[]])",
+        "[]",
+        "null",
+    });
+    auto tracking = makeNestedArrayVectorFromJson<int64_t>({
+        R"([[10001,10002,10003],[20001,null,20003],[],null,
+            [9223372036854775807,-9223372036854775808]])",
+        "[[null,null,null],[],null]",
+        "[]",
+        "null",
+    });
+    auto measurements = makeRowVector(
+        {"temperatures", "weights"},
+        {makeArrayVectorFromJson<double>(
+             {"[36.5,37.2,null,-12.75,0.0]", "[]", "null", "null"}),
+         makeArrayVectorFromJson<double>(
+             {"[1.25,2.50,3.75]", "null", "null", "null"})},
+        [](auto i) { return i == 3; });
+    return makeRowVector(
+        {"order_id",
+         "customer",
+         "shipments",
+         "categories",
+         "tracking_ids",
+         "price_history",
+         "measurements"},
+        {makeFlatVector<int64_t>({1001, 1002, 1003, 1004}),
+         customer,
+         shipments(),
+         categories,
+         tracking,
+         priceHistory(),
+         measurements});
   }
 
   RowVectorPtr batch(int seed) {
@@ -448,6 +574,15 @@ TEST_P(TupleTest, complexFormat) {
   EXPECT_EQ(dense->layout.childLayouts[0], nullptr);
   EXPECT_EQ(dense->layout.variableColumns.size(), 2);
   EXPECT_ANY_THROW(TupleSegment(manager_, dense, {}, GetParam()));
+
+  // Scalar-only files also carry the complex format in the footer.
+  auto input = makeRowVector({makeFlatVector<int32_t>({42})});
+  TupleSegment segment(manager_, metadata(input, options), {}, GetParam());
+  segment.append(*input);
+  TuplesFile::write(path(), segment);
+  auto restored = TuplesFile::read(path(), manager_);
+  EXPECT_EQ(restored->metadata().layout.complexFormat, options.complexFormat);
+  test::assertEqualVectors(input, restored->toVector(0, pool()));
 }
 
 TEST_P(TupleTest, toVectorSelectionAndProjection) {
@@ -612,6 +747,78 @@ TEST_P(TupleTest, allTypesRoundTrip) {
   test::assertEqualVectors(input, result);
 }
 
+TEST_P(TupleTest, packedArrayHeader) {
+  auto arrays =
+      makeArrayVectorFromJson<int32_t>({"[]", "[1,2]", "[null,3]", "null"});
+  auto input = makeRowVector({arrays});
+  auto meta = metadata(input);
+  TupleSegment segment(manager_, meta, {}, GetParam());
+  segment.append(*input);
+  ASSERT_EQ(segment.parts().size(), 1);
+  // The null array has no header. The null element needs a padded bitmap.
+  EXPECT_EQ(segment.parts()[0].heapSize, 4 + 12 + 16);
+  {
+    auto pin = segment.pinPart(0);
+    const auto& layout = meta->layout;
+    auto check = [&](int row, uint32_t offset, uint32_t size, uint32_t header) {
+      auto ref = folly::loadUnaligned<HeapRef>(
+          pin.rows() + row * layout.rowStride + layout.columns[0].offset);
+      EXPECT_EQ(ref.offset, offset);
+      EXPECT_EQ(ref.size, size);
+      EXPECT_EQ(folly::loadUnaligned<uint32_t>(pin.heap() + offset), header);
+    };
+    check(0, 0, 4, 0);
+    check(1, 4, 12, 2);
+    check(2, 16, 16, 0x80000002u);
+    EXPECT_EQ(pin.heap()[20], 1);
+    EXPECT_TRUE(layout.columns[0].null.test(pin.rows() + 3 * layout.rowStride));
+  }
+  TuplesFile::write(path(), segment);
+  auto copy = TuplesFile::read(path(), manager_);
+  test::assertEqualVectors(input, copy->toVector(0, pool()));
+}
+
+TEST_P(TupleTest, packedMapHeader) {
+  // Exercise all bitmap combinations at the storage layer.
+  auto maps = makeMapVector(
+      {0, 0, 1, 2, 3, 4},
+      makeNullableFlatVector<int32_t>({10, std::nullopt, 30, std::nullopt}),
+      makeNullableFlatVector<int32_t>({11, 21, std::nullopt, std::nullopt}),
+      {5});
+  auto input = makeRowVector({maps});
+  auto meta = metadata(input);
+  TupleSegment segment(manager_, meta, {}, GetParam());
+  segment.append(*input);
+  ASSERT_EQ(segment.parts().size(), 1);
+  EXPECT_EQ(segment.parts()[0].heapSize, 8 + 16 + 20 + 20 + 24);
+  {
+    auto pin = segment.pinPart(0);
+    const auto& layout = meta->layout;
+    auto check = [&](int row, uint32_t size, uint32_t header, uint32_t split) {
+      auto ref = folly::loadUnaligned<HeapRef>(
+          pin.rows() + row * layout.rowStride + layout.columns[0].offset);
+      EXPECT_EQ(ref.size, size);
+      const auto* data = pin.heapBase() + ref.offset;
+      EXPECT_EQ(folly::loadUnaligned<uint32_t>(data), header);
+      EXPECT_EQ(folly::loadUnaligned<uint32_t>(data + 4), split);
+    };
+    check(0, 8, 0, 8);
+    check(1, 16, 1, 12);
+    check(2, 20, 0x40000001u, 16);
+    check(3, 20, 0x80000001u, 12);
+    check(4, 24, 0xc0000001u, 16);
+    EXPECT_TRUE(layout.columns[0].null.test(pin.rows() + 5 * layout.rowStride));
+  }
+  TuplesFile::write(path(), segment);
+  auto copy = TuplesFile::read(path(), manager_);
+  test::assertEqualVectors(input, copy->toVector(0, pool()));
+
+  // A count overlapping the first flag must fail before accessing children.
+  maps->setOffsetAndSize(0, 0, 1 << 30);
+  EXPECT_ANY_THROW(segment.append(*input));
+  EXPECT_EQ(segment.chunks().size(), 1);
+}
+
 TEST_P(TupleTest, orderLayout) {
   auto input = order();
   const auto& tags = input->childAt(1)->as<RowVector>()->childAt(2);
@@ -619,14 +826,14 @@ TEST_P(TupleTest, orderLayout) {
   const auto& fees = input->childAt(3);
   auto meta = metadata(input);
   const auto& layout = meta->layout;
-  TupleSegment segment(manager_, meta, {layout.rowStride, 336}, GetParam());
+  TupleSegment segment(manager_, meta, {layout.rowStride, 304}, GetParam());
   for (int i = 0; i < 3; ++i) {
     segment.append(*input);
     auto pin = segment.pinPart(i);
     const auto& part = segment.parts()[i];
-    ASSERT_EQ(part.heapSize, 168);
+    ASSERT_EQ(part.heapSize, 152);
     const auto start = part.heapBlockOffset;
-    ASSERT_EQ(start, i % 2 * 168);
+    ASSERT_EQ(start, i % 2 * 152);
     const auto* row = pin.rows();
     const auto* ship = row + layout.columns[1].offset;
     const auto& fields = layout.childLayouts[1]->columns;
@@ -638,10 +845,10 @@ TEST_P(TupleTest, orderLayout) {
       EXPECT_EQ(pin.heapBase() + ref.offset, pin.heap() + offset);
       return ref;
     };
-    auto tagRef = check(ship + fields[2].offset, 22, 34);
-    auto itemRef = check(row + layout.columns[2].offset, 56, 53);
-    auto feesRef = check(row + layout.columns[3].offset, 109, 39);
-    check(row + layout.columns[4].offset, 148, 20);
+    auto tagRef = check(ship + fields[2].offset, 22, 30);
+    auto itemRef = check(row + layout.columns[2].offset, 52, 49);
+    auto feesRef = check(row + layout.columns[3].offset, 101, 35);
+    check(row + layout.columns[4].offset, 136, 16);
     auto labels = pin.collectionColumn(*tags->type(), tagRef);
     ASSERT_EQ(labels.size(), 4);
     EXPECT_EQ(labels.bytesAt(0), "CN");
@@ -659,16 +866,18 @@ TEST_P(TupleTest, orderLayout) {
     auto word = [&](int offset) {
       return folly::loadUnaligned<uint32_t>(pin.heap() + offset);
     };
-    EXPECT_EQ(word(22), 4);
-    EXPECT_EQ(word(26), 1);
-    EXPECT_EQ(pin.heap()[30], 2);
+    EXPECT_EQ(word(22), 0x80000004u);
+    EXPECT_EQ(pin.heap()[26], 2);
     const uint32_t expected[] = {0, 2, 2, 2, 5};
-    EXPECT_EQ(memcmp(pin.heap() + 31, expected, sizeof(expected)), 0);
-    EXPECT_EQ(std::string_view(pin.heap() + 51, 5), "CNVIP");
-    EXPECT_EQ(word(105), 1);
-    EXPECT_EQ(word(144), 500);
-    EXPECT_EQ(word(152), 0);
-    EXPECT_EQ(word(164), 325);
+    EXPECT_EQ(memcmp(pin.heap() + 27, expected, sizeof(expected)), 0);
+    EXPECT_EQ(std::string_view(pin.heap() + 47, 5), "CNVIP");
+    EXPECT_EQ(word(52), 2);
+    EXPECT_EQ(word(97), 1);
+    EXPECT_EQ(word(101), 2);
+    EXPECT_EQ(word(105), 27);
+    EXPECT_EQ(word(132), 500);
+    EXPECT_EQ(word(136), 3);
+    EXPECT_EQ(word(148), 325);
   }
   moveHeap(segment, 0);
   test::assertEqualVectors(input, segment.readChunk(1, pool()));
@@ -682,7 +891,7 @@ TEST_P(TupleTest, orderLayout) {
   // A decreasing offset inside the second part must fail on file load.
   {
     std::fstream file(path(), std::ios::in | std::ios::out | std::ios::binary);
-    file.seekp(3 * layout.rowStride + 168 + 39);
+    file.seekp(3 * layout.rowStride + 152 + 35);
     const uint32_t bad = 1;
     file.write(reinterpret_cast<const char*>(&bad), sizeof(bad));
   }
@@ -745,6 +954,8 @@ TEST_P(TupleTest, nestedFileValidation) {
     auto pin = segment.pinPart(0);
     auto ref = folly::loadUnaligned<HeapRef>(
         pin.rows() + meta->layout.columns[0].offset);
+    // Outer count + three offsets + two inner arrays ([1,2] and []).
+    EXPECT_EQ(ref.size, 4 + 12 + 12 + 4);
     auto column = pin.collectionColumn(*arrays->type(), ref);
     EXPECT_EQ(column.size(), 2);
     EXPECT_EQ(column.collectionAt(1).size(), 0);
@@ -775,11 +986,12 @@ TEST_P(TupleTest, nestedFileValidation) {
     EXPECT_ANY_THROW(TuplesFile::read(path(), manager_));
   };
   corrupt(footer, uint64_t{0});
+  corrupt(2 * meta->layout.rowStride, uint32_t{0xffffffff});
   corrupt(footer + 8, uint8_t{255});
   corrupt(footer + 8, uint8_t{1});
   corrupt(meta->layout.columns[0].offset, uint32_t{1});
   // Array's final offset is relative to its data, not the whole part.
-  corrupt(2 * meta->layout.rowStride + 16, uint32_t{25});
+  corrupt(2 * meta->layout.rowStride + 12, uint32_t{17});
 }
 
 TEST_P(TupleTest, allNullRowElements) {
@@ -789,6 +1001,114 @@ TEST_P(TupleTest, allNullRowElements) {
   TupleSegment segment(manager_, metadata(input), {}, GetParam());
   segment.append(*input);
   test::assertEqualVectors(input, segment.readChunk(0, pool()));
+}
+
+TEST_P(TupleTest, deepNestedRoundTrip) {
+  auto input = deepOrders();
+  auto checkPinned = [](TupleSegment& segment) {
+    ASSERT_EQ(segment.parts().size(), 1);
+    ASSERT_EQ(segment.parts()[0].count, 4);
+    auto pin = segment.pinPart(0);
+    const auto& layout = segment.metadata().layout;
+    const auto& type = *segment.metadata().type;
+    const auto* row = pin.rows();
+    // Full order, sparse order, empty collections, all complex fields null.
+    constexpr uint32_t kHeapSizes[] = {1484, 324, 64, 0};
+    ASSERT_TRUE(layout.rowHeapSizeOffset.has_value());
+    for (uint32_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(
+          folly::loadUnaligned<uint32_t>(
+              row + i * layout.rowStride + *layout.rowHeapSizeOffset),
+          kHeapSizes[i])
+          << "order " << 1001 + i;
+    }
+    const auto* customer = row + layout.columns[1].offset;
+    EXPECT_EQ(
+        externalDataAt(customer, layout.childLayouts[1]->columns[1]),
+        pin.heap());
+    auto collection = [&](uint32_t field, uint32_t column = 0) {
+      const auto ref =
+          folly::loadUnaligned<HeapRef>(row + layout.columns[field].offset);
+      EXPECT_LE(uint64_t(ref.offset) + ref.size, kHeapSizes[0]);
+      return pin.collectionColumn(*type.childAt(field), ref, column);
+    };
+
+    // shipments[0].packages["package_001"][0].attributes["color"][1].
+    auto shipments = collection(2);
+    EXPECT_TRUE(shipments.isNullAt(2));
+    auto packages = shipments.childAt(1);
+    ASSERT_EQ(packages.collectionAt(0, 0).bytesAt(0), "package_001");
+    auto lists = packages.collectionAt(0, 1);
+    EXPECT_EQ(lists.collectionAt(1).size(), 0);
+    EXPECT_TRUE(lists.isNullAt(2));
+    auto items = lists.collectionAt(0);
+    EXPECT_TRUE(items.isNullAt(2));
+    auto attributes = items.childAt(3);
+    ASSERT_EQ(attributes.collectionAt(0, 0).bytesAt(0), "color");
+    auto colors = attributes.collectionAt(0, 1).collectionAt(0);
+    EXPECT_EQ(colors.bytesAt(1), "blue");
+    EXPECT_TRUE(colors.isNullAt(2));
+    ASSERT_EQ(attributes.collectionAt(1, 0).bytesAt(1), "size");
+    EXPECT_TRUE(attributes.collectionAt(1, 1).isNullAt(1));
+
+    auto categories = collection(3);
+    auto clothing = categories.collectionAt(1);
+    EXPECT_TRUE(clothing.isNullAt(1));
+    EXPECT_FALSE(clothing.isNullAt(2));
+    EXPECT_TRUE(clothing.bytesAt(2).empty());
+    EXPECT_EQ(categories.collectionAt(2).size(), 0);
+    EXPECT_TRUE(categories.isNullAt(3));
+    auto tracking = collection(4);
+    EXPECT_EQ(
+        folly::loadUnaligned<int64_t>(
+            tracking.collectionAt(0).bytesAt(2).data()),
+        10003);
+    EXPECT_TRUE(tracking.collectionAt(1).isNullAt(1));
+
+    auto skus = collection(5, 0);
+    auto history = collection(5, 1);
+    ASSERT_EQ(skus.bytesAt(0), "A12");
+    ASSERT_EQ(
+        folly::loadUnaligned<int64_t>(
+            history.collectionAt(0, 0).bytesAt(1).data()),
+        20250102);
+    auto prices = history.collectionAt(0, 1);
+    EXPECT_EQ(
+        folly::loadUnaligned<int128_t>(
+            prices.collectionAt(1).bytesAt(1).data()),
+        15550000);
+    EXPECT_EQ(prices.collectionAt(2).size(), 0);
+    EXPECT_TRUE(prices.isNullAt(3));
+    EXPECT_EQ(history.collectionAt(2).size(), 0);
+    EXPECT_TRUE(history.isNullAt(3));
+
+    const auto* measurements = row + layout.columns[6].offset;
+    const auto ref = folly::loadUnaligned<HeapRef>(
+        measurements + layout.childLayouts[6]->columns[0].offset);
+    auto temperatures = pin.collectionColumn(*type.childAt(6)->childAt(0), ref);
+    EXPECT_EQ(
+        folly::loadUnaligned<double>(temperatures.bytesAt(3).data()), -12.75);
+  };
+
+  {
+    TupleSegment segment(manager_, metadata(input), {}, GetParam());
+    segment.append(*input);
+    ASSERT_NO_FATAL_FAILURE(checkPinned(segment));
+    ASSERT_EQ(manager_->stats().pinnedResidentBytes, 0);
+    const auto oldBase = segment.parts()[0].baseHeapPtr;
+    moveHeap(segment, 0);
+    ASSERT_NO_FATAL_FAILURE(checkPinned(segment));
+    EXPECT_NE(segment.parts()[0].baseHeapPtr, oldBase);
+    TuplesFile::write(path(), segment);
+  }
+  RowVectorPtr result;
+  {
+    auto restored = TuplesFile::read(path(), manager_);
+    ASSERT_EQ(*restored->metadata().type, *input->type());
+    ASSERT_NO_FATAL_FAILURE(checkPinned(*restored));
+    result = restored->toVector(0, pool());
+  }
+  test::assertEqualVectors(input, result);
 }
 
 TEST_P(TupleTest, nestedRoundTrip) {

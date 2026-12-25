@@ -20,7 +20,7 @@
 
 namespace bytedance::bolt::tuple {
 
-// Persisted in BTUPLES2. Keep the numeric values stable.
+// Stored as one byte in every TuplesFile footer.
 enum class TupleComplexFormat : uint8_t {
   kNormal = 0,
   kDenseRow = 1,

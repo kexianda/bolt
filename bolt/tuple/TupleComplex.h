@@ -23,6 +23,16 @@
 
 namespace bytedance::bolt::tuple::detail {
 
+// ArrayVector sizes are non-negative int32_t values. The high bit of the
+// count word indicates that an element null bitmap follows.
+constexpr uint32_t kArrayHasNulls = 1u << 31;
+constexpr uint32_t kArrayHeaderSize = sizeof(uint32_t);
+// MAP packs the key and value bitmap flags into bits 30 and 31. The
+// second word is the full byte offset of the values column.
+constexpr uint32_t kMapCountBits = 30;
+constexpr uint32_t kMapCountMask = (1u << kMapCountBits) - 1;
+constexpr uint32_t kMapHeaderSize = 2 * sizeof(uint32_t);
+
 // Decode nested wrappers once per append. Indices into children refer to
 // the decoded parent's base, not the outer dictionary.
 struct NestedInput {

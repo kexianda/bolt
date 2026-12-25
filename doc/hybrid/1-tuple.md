@@ -740,16 +740,9 @@ class TupleSegment {
 读回时校验偏移和长度都在切片内，用 `heapBase + heapBlockOffset + offsetInPart` 恢复指针，
 将 `baseHeapPtr` 初始化为当前块首地址。后续本地重定位仍按块基址差值处理。
 
-按整个 schema（含嵌套字段）选择所需的最高文件版本。BTUPLES2 起，版本标识后紧跟 1 B 的 complexFormat。
+所有 schema 使用同一种文件格式。footer 以 8 B 的版本标识 `0x1812251605080001` 开头，紧跟 1 B 的 `complexFormat`，
+纯标量文件也保留该字段。ARRAY 和 MAP 节点分别使用 4 B 和 8 B 的头部。
 
-| 文件版本 | 写入条件 |
-| --- | --- |
-| BTUPLES1 | 仅含原生标量 |
-| BTUPLES2 | 含逻辑类型或 ROW，且不含 ARRAY 和 MAP |
-| BTUPLES3 | 含 ARRAY 且不含 MAP，ARRAY 头为 4 B |
-| BTUPLES4 | 含 MAP，MAP 头为 8 B，ARRAY 头为 4 B |
-
-读端拒绝包含旧版 8 B ARRAY 头或 12 B MAP 头的文件，避免把原 flags 字段误读为数据。
 [TuplesFile](../../bolt/tuple/TuplesFile.cpp) 递归写入类型，ROW 保存字段数和字段名，ARRAY 和 MAP 的子类型数量由类型决定。
 原生类型用 1 B 的 TypeKind 标识。逻辑类型用 `0xff` 加类型名标识，DECIMAL 再写入各占 1 B 的 precision 和 scale。
 DATE 和两种 INTERVAL 按名称恢复。TIMESTAMP WITH TIME ZONE 等无参数自定义类型要求读写两端均已注册。

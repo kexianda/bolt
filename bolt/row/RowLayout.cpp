@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-#include "bolt/tuple/TupleLayout.h"
+#include "bolt/row/RowLayout.h"
 
 #include <algorithm>
 #include <bit>
 #include <span>
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 namespace {
 
 const RowType& checkedType(const RowTypePtr& type) {
@@ -32,11 +32,11 @@ struct Field {
   uint32_t size;
   uint32_t alignment;
   bool nullable;
-  TupleField* output;
+  RowField* output;
 };
 
 uint32_t checkedOffset(uint64_t offset) {
-  BOLT_USER_CHECK_LE(offset, UINT32_MAX, "Tuple layout too large");
+  BOLT_USER_CHECK_LE(offset, UINT32_MAX, "Row layout too large");
   return offset;
 }
 
@@ -96,7 +96,7 @@ uint32_t layoutGroup(std::span<const Field> fields, uint32_t begin) {
 }
 
 void checkType(const Type& type, uint32_t depth) {
-  BOLT_USER_CHECK_LE(depth, 64, "Tuple nesting too deep");
+  BOLT_USER_CHECK_LE(depth, 64, "Row nesting too deep");
   if (type.isRow() || type.isMap() || type.isArray()) {
     for (uint32_t i = 0; i < type.size(); ++i) {
       checkType(*type.childAt(i), depth + 1);
@@ -105,18 +105,18 @@ void checkType(const Type& type, uint32_t depth) {
   }
   BOLT_USER_CHECK(
       type.isPrimitiveType() && type.kind() <= TypeKind::HUGEINT,
-      "Unsupported tuple type {}",
+      "Unsupported row type {}",
       type.toString());
 }
 
 } // namespace
 
-TupleLayout::TupleLayout(const RowType& type, const TupleOptions& options)
-    : TupleLayout(type, options, false) {}
+RowLayout::RowLayout(const RowType& type, const RowOptions& options)
+    : RowLayout(type, options, false) {}
 
-TupleLayout::TupleLayout(
+RowLayout::RowLayout(
     const RowType& type,
-    const TupleOptions& options,
+    const RowOptions& options,
     bool nested)
     : columns(type.size()),
       childLayouts(type.size()),
@@ -124,9 +124,9 @@ TupleLayout::TupleLayout(
       accumulators(options.accumulators.size()) {
   if (!nested) {
     BOLT_USER_CHECK(
-        complexFormat == TupleComplexFormat::kNormal ||
-            complexFormat == TupleComplexFormat::kDenseRow,
-        "Unknown tuple complex format");
+        complexFormat == RowComplexFormat::kNormal ||
+            complexFormat == RowComplexFormat::kDenseRow,
+        "Unknown row complex format");
     checkType(type, 0);
   }
   BOLT_USER_CHECK_LE(options.numKeys, type.size());
@@ -163,9 +163,9 @@ TupleLayout::TupleLayout(
   for (uint32_t i = 0; i < type.size(); ++i) {
     const auto& child = type.childAt(i);
     hasComplex |= !child->isPrimitiveType();
-    if (child->isRow() && complexFormat == TupleComplexFormat::kNormal) {
-      childLayouts[i] = std::shared_ptr<const TupleLayout>(
-          new TupleLayout(child->asRow(), {}, true));
+    if (child->isRow() && complexFormat == RowComplexFormat::kNormal) {
+      childLayouts[i] = std::shared_ptr<const RowLayout>(
+          new RowLayout(child->asRow(), {}, true));
       hasStringPointers |= childLayouts[i]->hasStringPointers;
       if (!childLayouts[i]->variableColumns.empty()) {
         variableColumns.push_back(i);
@@ -231,9 +231,9 @@ TupleLayout::TupleLayout(
   rowStride = alignOffset(cursor, alignment);
 }
 
-TupleMetadata::TupleMetadata(RowTypePtr schema, TupleOptions opts)
+RowMetadata::RowMetadata(RowTypePtr schema, RowOptions opts)
     : type(std::move(schema)),
       options(std::move(opts)),
       layout(checkedType(type), options) {}
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

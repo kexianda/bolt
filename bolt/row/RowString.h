@@ -20,7 +20,7 @@
 
 #include <folly/lang/Bits.h>
 
-namespace bytedance::bolt::tuple::detail {
+namespace bytedance::bolt::row::detail {
 
 // Packed StringView stores length, prefix, then the pointer (or inline
 // suffix). Never load a stale pointer as a live C++ pointer.
@@ -33,4 +33,4 @@ inline void relocateString(char* value, uintptr_t oldBase, uintptr_t newBase) {
   folly::storeUnaligned(slot, newBase + (address - oldBase));
 }
 
-} // namespace bytedance::bolt::tuple::detail
+} // namespace bytedance::bolt::row::detail

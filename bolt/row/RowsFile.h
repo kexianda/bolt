@@ -16,28 +16,28 @@
 
 #pragma once
 
-#include "bolt/tuple/TupleSegment.h"
+#include "bolt/row/RowSegment.h"
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 
-struct TuplesFileFooter {
-  std::shared_ptr<const TupleMetadata> metadata;
+struct RowsFileFooter {
+  std::shared_ptr<const RowMetadata> metadata;
   std::vector<uint64_t> rowBlockOffsets;
   std::vector<uint64_t> heapBlockOffsets;
-  std::vector<TupleChunk> chunks;
+  std::vector<RowChunk> chunks;
   // The on-disk encoding omits baseHeapPtr. It is zero until relocation.
-  std::vector<TupleChunkPart> parts;
+  std::vector<RowChunkPart> parts;
 };
 
 // Seekable, versioned format for processes using the same Bolt scalar ABI.
-class TuplesFile {
+class RowsFile {
  public:
-  static void write(const std::string& path, const TupleSegment& segment);
+  static void write(const std::string& path, const RowSegment& segment);
 
-  static std::unique_ptr<TupleSegment> read(
+  static std::unique_ptr<RowSegment> read(
       const std::string& path,
       std::shared_ptr<memory::bm::BufferManager> manager,
-      TupleBlockSizes sizes = {});
+      RowBlockSizes sizes = {});
 };
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

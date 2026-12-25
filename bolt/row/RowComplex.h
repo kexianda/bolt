@@ -18,10 +18,10 @@
 
 #include <functional>
 
-#include "bolt/tuple/TupleSegment.h"
-#include "bolt/tuple/TupleString.h"
+#include "bolt/row/RowSegment.h"
+#include "bolt/row/RowString.h"
 
-namespace bytedance::bolt::tuple::detail {
+namespace bytedance::bolt::row::detail {
 
 // ArrayVector sizes are non-negative int32_t values. The high bit of the
 // count word indicates that an element null bitmap follows.
@@ -59,16 +59,16 @@ void encodeNested(
     const DecodedVector& input,
     const NestedInput& nested,
     vector_size_t index,
-    const TupleField& field,
-    const TupleLayout* child,
+    const RowField& field,
+    const RowLayout* child,
     char* row,
     HeapWriter& heap);
 
 void gatherNested(
     BaseVector& output,
     vector_size_t index,
-    const TupleField& field,
-    const TupleLayout* child,
+    const RowField& field,
+    const RowLayout* child,
     const char* row,
     const char* heapBase);
 
@@ -78,7 +78,7 @@ void validateCollection(const Type& type, std::string_view bytes);
 // inline ROWs, observing nulls at every level.
 template <typename Visitor>
 void visitReferences(
-    const TupleLayout& layout,
+    const RowLayout& layout,
     const RowType& type,
     char* row,
     const Visitor& visitor) {
@@ -97,4 +97,4 @@ void visitReferences(
   }
 }
 
-} // namespace bytedance::bolt::tuple::detail
+} // namespace bytedance::bolt::row::detail

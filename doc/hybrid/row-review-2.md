@@ -1,12 +1,12 @@
-# bolt::Tuple 第二轮设计评审
+# Bolt Row 第二轮设计评审
 
-评审对象为 [Tuple 设计](1-tuple.md)，关联 [Row-based Aggregation](2-row-based-agg.md)、[CompositeRowVector 路径](CompositeRowVector.md) 和 [第一轮评审](1-tuple-review.md)。Bolt 源码与原始设计行号以 `hybrid@695be456` 为准，DuckDB 源码以 `dd6785a4687c` 为准。以下区分现有实现、设计缺口和建议方案。
+评审对象为 [Row 设计](1-row.md)，关联 [Row-based Aggregation](2-row-based-agg.md)、[CompositeRowVector 路径](CompositeRowVector.md) 和第一轮评审（见下述历史提交）。Bolt 源码与原始设计行号以 `hybrid@695be456` 为准，DuckDB 源码以 `dd6785a4687c` 为准。以下区分现有实现、设计缺口和建议方案。
 
 ## 结论与优先级
 
 建议保留分组 null bitmap、逻辑 chunk 与物理 block 分离、不可变字符串单调分配的方向。第一阶段先按设计中的 12 列输入做存储和文件往返，暂不改算子。最大的设计决策是 **Writer 在什么时候知道一行需要多少行外空间**。这个选择决定 part 的结构、重定位方式和可独立回收的范围。
 
-**DuckDB 在写入前按整行预留空间，保证一个 part 至多依赖一个 tuple heap block。Bolt 的 BmRowContainer 按值分配，允许一行引用多个 heap block，按 chunk 记录所有相关块。** 两套方案均可行。当前草案采用了前者的 part 描述符，分配规则仍允许后者的写入行为。
+**DuckDB 在写入前按整行预留空间，保证一个 part 至多依赖一个 row heap block。Bolt 的 BmRowContainer 按值分配，允许一行引用多个 heap block，按 chunk 记录所有相关块。** 两套方案均可行。当前草案采用了前者的 part 描述符，分配规则仍允许后者的写入行为。
 
 | 优先级 | 评审项 | 需要确定的行为 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ P0 中的分区协议影响未来 Shuffle 接入。独立可寻址的本地文�
 
 ## 1. 一行引用多个 heap block 时如何处理
 
-[分配器草案](1-tuple.md#L156-L164) 提到小字符串从 arena 分配，大字符串单独分配。[TupleChunkPart](1-tuple.md#L205-L226) 只有一组 `heapBlockIdx / heapBlockOffset / oldBasePtr / newBasePtr`。如果一行的 A、B 两列分别指向不同的块，把 `count` 减到 1 也无法让一个基址同时解释这两个指针。
+[分配器草案](1-row.md#L156-L164) 提到小字符串从 arena 分配，大字符串单独分配。[RowChunkPart](1-row.md#L205-L226) 只有一组 `heapBlockIdx / heapBlockOffset / oldBasePtr / newBasePtr`。如果一行的 A、B 两列分别指向不同的块，把 `count` 减到 1 也无法让一个基址同时解释这两个指针。
 
 ### 1.1 用同一行对照两种写法
 
@@ -31,7 +31,7 @@ P0 中的分区协议影响未来 Shuffle 接入。独立可寻址的本地文�
 
 | 路径 | H0 | H1 | 该行依赖 |
 | --- | --- | --- | --- |
-| DuckDB 普通 tuple 写入 | 剩余 40 B 放不下整行 | A 在 [0,30)，B 在 [30,80) | R0、H1 |
+| DuckDB 普通 row 写入 | 剩余 40 B 放不下整行 | A 在 [0,30)，B 在 [30,80) | R0、H1 |
 | BmRowContainer 逐字段写入 | A 在 [216,246)，余 10 B | B 在 [0,50) | R0、H0、H1 |
 
 ```text
@@ -62,7 +62,7 @@ DuckDB 的 [TupleDataChunkPart](https://github.com/duckdb/duckdb/blob/dd6785a468
 
 例如 `heap_sizes = [30, 80, 0, 25]`，当前块还剩 40 B，固定行空间充足。第一 part 接收第 0 行，第二 part 在新块接收第 1–3 行，合计 105 B。第二 part 的行起点相对切片分别为 0、80、80，零长度行不消耗空间。
 
-**适用边界。** 以上约束覆盖 TupleDataCollection 负责写入的变长列。聚合函数内部还有独立的 [aggregate allocator](https://github.com/duckdb/duckdb/blob/dd6785a4687cd22ed75fc190d854efd43bee5909/src/execution/aggregate_hashtable.cpp#L53-L64)。在这个 DuckDB 版本中，可导出的聚合状态另有 [spill 计划和状态序列化](https://github.com/duckdb/duckdb/blob/dd6785a4687cd22ed75fc190d854efd43bee5909/src/execution/aggregate_state_spilling.cpp#L41-L131)。不能由普通 tuple 的单 heap 约束推断任意 accumulator 内部引用都能按同一基址修复。
+**适用边界。** 以上约束覆盖 TupleDataCollection 负责写入的变长列。聚合函数内部还有独立的 [aggregate allocator](https://github.com/duckdb/duckdb/blob/dd6785a4687cd22ed75fc190d854efd43bee5909/src/execution/aggregate_hashtable.cpp#L53-L64)。在这个 DuckDB 版本中，可导出的聚合状态另有 [spill 计划和状态序列化](https://github.com/duckdb/duckdb/blob/dd6785a4687cd22ed75fc190d854efd43bee5909/src/execution/aggregate_state_spilling.cpp#L41-L131)。不能由普通 row 的单 heap 约束推断任意 accumulator 内部引用都能按同一基址修复。
 
 ### 1.3 BmRowContainer 如何允许一行引用多个 heap block
 
@@ -75,24 +75,24 @@ DuckDB 的 [TupleDataChunkPart](https://github.com/duckdb/duckdb/blob/dd6785a468
 
 对前面的 A、B，若 H0 从 `0x1000` 移至 `0x5000`，H1 从 `0x3000` 移至 `0x9000`，则 A 从 `0x10D8` 修复为 `0x50D8`，B 从 `0x3000` 修复为 `0x9000`。若只移动 H1，A 无需修改。现有 [多字符串列回读测试](../../bolt/exec/bm/tests/BmRowContainerReadTest.cpp#L1347-L1394) 使用两列 VARCHAR、32 行和 256 B heap，可作为测试起点。
 
-### 1.4 对 Tuple 的建议
+### 1.4 对 Row 的建议
 
-| 维度 | DuckDB 普通 tuple 路径 | BmRowContainer 正常复制路径 |
+| 维度 | DuckDB 普通 row 路径 | BmRowContainer 正常复制路径 |
 | --- | --- | --- |
 | 预留粒度 | 按行累计，再按连续行分配 | 按单个值分配 |
-| 单行引用 | 至多一个 tuple heap block | 允许多个 heap block |
+| 单行引用 | 至多一个 row heap block | 允许多个 heap block |
 | 元数据 | 每个 part 一段 row、一段可选 heap | 每个 chunk 一个 row block、多组 heap 基址 |
 | 重定位 | 已知所属块，按 part 修复 | 扫描变长列，匹配发生移动的旧地址区间 |
 | 成本 | 多一遍大小计算，块尾可能留空 | 省去整行预计算，pin 和重定位粒度较粗 |
 | 适用场景 | 批量追加、不可变输出、按行搬运 | 逐字段写入、事前无法确定整行长度 |
 
-建议第一阶段的 `RowVector → Tuple` 采用 DuckDB 式预留，维持现有单 heap 描述符，补上 `heapSize` 和无 heap 标记。每一行恰好属于一个 part，任何非内联字段都必须完整落在该 part 的 heap 切片内。超大分配按整行总量触发。超出可表示大小时显式拒绝或回退，并在分配前做溢出检查。
+建议第一阶段的 `RowVector → Row` 采用 DuckDB 式预留，维持现有单 heap 描述符，补上 `heapSize` 和无 heap 标记。每一行恰好属于一个 part，任何非内联字段都必须完整落在该 part 的 heap 切片内。超大分配按整行总量触发。超出可表示大小时显式拒绝或回退，并在分配前做溢出检查。
 
 [聚合输出草案](2-row-based-agg.md#L56-L60) 希望复用 key heap，另建 accumulator heap。若必须保留这项能力，可以把一段行的 key 与 accumulator 引用分别描述，或采用多 heap 映射。给同一行范围简单追加第二个扫描 part 会使行数和字段归属含混。第一版可先支持固定大小的 SUM、AVG 状态，变长状态输出时再选择重新打包或扩展映射。
 
 ## 2. 地址重定位与重复 spill
 
-[草案的 oldBasePtr 和 newBasePtr](1-tuple.md#L205-L215) 可以描述一次迁移。重复迁移还需要保证元数据与下一次读到的 row block 内容一致。以一个始终位于 heap 偏移 `0x100` 的字符串为例。
+[草案的 oldBasePtr 和 newBasePtr](1-row.md#L205-L215) 可以描述一次迁移。重复迁移还需要保证元数据与下一次读到的 row block 内容一致。以一个始终位于 heap 偏移 `0x100` 的字符串为例。
 
 | 时刻 | row 内的地址 | 记录的 heap 基址 | 结果 |
 | --- | --- | --- | --- |
@@ -111,7 +111,7 @@ DuckDB 的 [TupleDataChunkPart](https://github.com/duckdb/duckdb/blob/dd6785a468
 
 ## 3. 分开管理逻辑块与 pin
 
-[TupleSegment 草案](1-tuple.md#L228-L235) 只保存 `vector<BufferHandle>`。根据 [BM 所有权约定](../../bolt/common/memory/bm/Usage.md#L8-L19)，`shared_ptr<BlockHandle>` 保留逻辑块，`BufferHandle` 表示一次 pin，后者只能移动并在[析构时自动 Unpin](../../bolt/common/memory/bm/BufferHandle.cpp#L70-L85)。长期保留所有 pin 会阻止回收。若销毁 pin 又没有保留逻辑引用，将失去重新加载的入口。
+[RowSegment 草案](1-row.md#L228-L235) 只保存 `vector<BufferHandle>`。根据 [BM 所有权约定](../../bolt/common/memory/bm/Usage.md#L8-L19)，`shared_ptr<BlockHandle>` 保留逻辑块，`BufferHandle` 表示一次 pin，后者只能移动并在[析构时自动 Unpin](../../bolt/common/memory/bm/BufferHandle.cpp#L70-L85)。长期保留所有 pin 会阻止回收。若销毁 pin 又没有保留逻辑引用，将失去重新加载的入口。
 
 建议 Segment 保存稳定 block ID、逻辑引用、capacity 和 used。写入上下文持有活跃块的 pin，扫描批次只持有所需块的 pin。输出可以共享一个拥有这些 pin 的对象。Metadata 应由 Segment 持有或共享，避免构造方退出后留下悬空引用。BufferManager 必须活得比全部块和 pin 更久，成员析构顺序也要满足这一点。
 
@@ -119,7 +119,7 @@ DuckDB 的 [TupleDataChunkPart](https://github.com/duckdb/duckdb/blob/dd6785a468
 
 ## 4. 文件必须能独立恢复
 
-[TuplesFileFooter 草案](1-tuple.md#L239-L269) 适合作为内存示意。落盘时要逐字段编码，不能直接复制 `std::vector`、`TypePtr`、裸指针和平台相关的 `size_t`。建议文件协议包含以下信息。
+[RowsFileFooter 草案](1-row.md#L239-L269) 适合作为内存示意。落盘时要逐字段编码，不能直接复制 `std::vector`、`TypePtr`、裸指针和平台相关的 `size_t`。建议文件协议包含以下信息。
 
 | 层次 | 最小信息 |
 | --- | --- |
@@ -148,7 +148,7 @@ sum(part.rowCount for part in chunk) == chunk.rowCount
 
 ## 5. Shuffle 分区必须能独立消费
 
-[文件尾读取方案](1-tuple.md#L261-L274) 依赖可寻址的完整文件。Spark 的 [ReaderStreamIterator](../../bolt/shuffle/sparksql/ReaderStreamIterator.h#L36-L43) 仅提供 `InputStream`。[AggBasic 的分区用例](../../bolt/exec/tests/AggBasic.cpp#L306-L342) 将每个 map 文件按 partition 长度切开，同一个 reducer 只拿到属于自己的多个区间。它可能看不到全局 footer，也没有随机跳到流末尾的保证。
+[文件尾读取方案](1-row.md#L261-L274) 依赖可寻址的完整文件。Spark 的 [ReaderStreamIterator](../../bolt/shuffle/sparksql/ReaderStreamIterator.h#L36-L43) 仅提供 `InputStream`。[AggBasic 的分区用例](../../bolt/exec/tests/AggBasic.cpp#L306-L342) 将每个 map 文件按 partition 长度切开，同一个 reducer 只拿到属于自己的多个区间。它可能看不到全局 footer，也没有随机跳到流末尾的保证。
 
 ```text
 Map 0   [P0 frame 0][P0 frame 1] [P1 frame 0]
@@ -173,7 +173,7 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 
 ## 6. Cursor 与批次释放
 
-[Partial 输出的 cursor](1-tuple.md#L162) 表示当前消费者的进度。若 C0 和 C1 共用 H0，消费完 C0 后 C1 仍需要 H0。还可能出现 C0 引用 H0、C1 全部内联、C2 再次引用 H0。[DuckDB 的扫描逻辑](https://github.com/duckdb/duckdb/blob/dd6785a4687cd22ed75fc190d854efd43bee5909/src/common/types/row/tuple_data_allocator.cpp#L369-L375) 专门保护了这个场景。
+[Partial 输出的 cursor](1-row.md#L162) 表示当前消费者的进度。若 C0 和 C1 共用 H0，消费完 C0 后 C1 仍需要 H0。还可能出现 C0 引用 H0、C1 全部内联、C2 再次引用 H0。[DuckDB 的扫描逻辑](https://github.com/duckdb/duckdb/blob/dd6785a4687cd22ed75fc190d854efd43bee5909/src/common/types/row/tuple_data_allocator.cpp#L369-L375) 专门保护了这个场景。
 
 [HashAggregation](../../bolt/exec/HashAggregation.cpp#L439-L457) 会在 partial flush 后调用 [GroupingSet::resetTable](../../bolt/exec/GroupingSet.cpp#L936-L940)。如果下游仍保存上一批，旧地址和元数据需要独立的所有权。建议区分三个动作。
 
@@ -185,7 +185,7 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 
 ## 7. 物理布局与寻址
 
-[布局图](1-tuple.md#L22-L28) 和 [TupleLayout 草案](1-tuple.md#L185-L203) 还需补全以下约定。
+[布局图](1-row.md#L22-L28) 和 [RowLayout 草案](1-row.md#L185-L203) 还需补全以下约定。
 
 - 明确 `fixedRowSize`、`rowStride`、每行行外字节数和 prefix 大小。[RowContainer::rowSize](../../bolt/exec/RowContainer.h#L346-L350) 包含变长大小，不能用来定位下一行。建议一个 Segment 固定一种布局。若支持中途 [关闭 normalized key](../../bolt/exec/RowContainer.h#L809-L817)，应在步长变化处切换布局并明确行指针原点。
 - part 内按字节计算 `rowBlockBase + rowOffset + localIndex * rowStride`。跨 part 扫描应先定位 part，再用局部行号。随机访问可用累计行数索引，重排后用 selection 或 RowId。普通紧凑字段使用安全的未对齐访问，accumulator 则要求首地址、偏移和步长均满足其对齐要求。
@@ -194,7 +194,7 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 
 ## 8. Null byte 的局部最优性
 
-[距离定义与布局算法](1-tuple.md#L38-L139) 采用字段起始位置到 null byte 的等权绝对距离之和。建议保留独立分组、优先复用 padding、插入后重新对齐和确定性 tie-break。以下为组首在 0、无额外控制信息时按候选边界枚举的结果。
+[距离定义与布局算法](1-row.md#L38-L139) 采用字段起始位置到 null byte 的等权绝对距离之和。建议保留独立分组、优先复用 padding、插入后重新对齐和确定性 tie-break。以下为组首在 0、无额外控制信息时按候选边界枚举的结果。
 
 | 紧凑字段或 accumulator | 对齐 | null byte | 组大小 | D(b) |
 | --- | ---: | ---: | ---: | ---: |
@@ -222,7 +222,7 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 
 ## 10. Keys 和 payload 分离
 
-[分离布局](1-tuple.md#L142-L153) 用不同 Segment 存储两侧，还要定义行与行如何对应。payload block 移动后，key 里的原生 payload 指针会失效。建议使用稳定的 `(segmentId, blockId, rowOffset)`，或在两边同序分配、行号始终同步时使用共同的逻辑行号。删除、排序和压缩要明确是否同步更新两侧。
+[分离布局](1-row.md#L142-L153) 用不同 Segment 存储两侧，还要定义行与行如何对应。payload block 移动后，key 里的原生 payload 指针会失效。建议使用稳定的 `(segmentId, blockId, rowOffset)`，或在两边同序分配、行号始终同步时使用共同的逻辑行号。删除、排序和压缩要明确是否同步更新两侧。
 
 [GroupingSet](../../bolt/exec/GroupingSet.cpp#L359-L378) 只为每个 aggregate 设置一套 offset。[Aggregate](../../bolt/exec/Aggregate.h#L354-L403) 从同一 group 地址访问状态、null 位和行大小。若 `lookup.hits[i]` 指向 key row，应在更新前批量生成 payload row 指针，并将对应 null 位和大小统计放在该基址能访问的范围内。
 
@@ -230,19 +230,19 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 
 ## 11. 物理 accumulator 与 SQL 中间结果
 
-[每个 accumulator 作为一个布局字段](1-tuple.md#L40-L44) 便于分配空间。向下游输出时要明确是直接合并内部状态，还是暴露 SQL 中间类型。以 `AVG(BIGINT)` 为例，内部状态为 `SumCount<double>`，Partial 输出为 `ROW(DOUBLE, BIGINT)`，Final 输出为 DOUBLE。
+[每个 accumulator 作为一个布局字段](1-row.md#L40-L44) 便于分配空间。向下游输出时要明确是直接合并内部状态，还是暴露 SQL 中间类型。以 `AVG(BIGINT)` 为例，内部状态为 `SumCount<double>`，Partial 输出为 `ROW(DOUBLE, BIGINT)`，Final 输出为 DOUBLE。
 
 对同一 key 的两行 NULL 输入，[Spark AVG](../../bolt/functions/sparksql/aggregates/AverageAggregate.cpp#L45-L65) 输出非空的 `(0, 0)`，而 [Presto 使用的基础实现](../../bolt/functions/lib/aggregates/AverageAggregateBase.h#L153-L184) 将中间 ROW 标为 NULL。直接把 accumulator 的 null bit 暴露给表达式会丢失差异。
 
-建议 Metadata 分别记录逻辑 schema、状态宽度与对齐、状态版本，以及直接 merge、重定位、导出和销毁能力。支持 `supportAccumulatorSerde()` 表示可以通过专用接口序列化，无法据此推断原始状态可以直接复制。接入 [Tuple Agg](2-row-based-agg.md#L23-L48) 时，先只对明确支持的状态和执行模式开启直接合并，并保留物化回退。
+建议 Metadata 分别记录逻辑 schema、状态宽度与对齐、状态版本，以及直接 merge、重定位、导出和销毁能力。支持 `supportAccumulatorSerde()` 表示可以通过专用接口序列化，无法据此推断原始状态可以直接复制。接入 [Row Agg](2-row-based-agg.md#L23-L48) 时，先只对明确支持的状态和执行模式开启直接合并，并保留物化回退。
 
 ## 12. 分区哈希与算子边界
 
-[HashFunctionEvaluator 支持计划](1-tuple.md#L271-L274) 还需要说明 Tuple 如何到达 Project。当前 [Operator](../../bolt/exec/Operator.h#L233-L249) 通过 RowVectorPtr 交接，[分区投影示例](../../bolt/exec/tests/AggBasic.cpp#L250-L269) 生成 `spark_hash(id) AS pid`，[Spark Hash](../../bolt/functions/sparksql/Hash.cpp#L1164-L1217) 有直接使用 DecodedVector 的路径。[Shuffle Writer](../../bolt/shuffle/sparksql/BoltShuffleWriter.cpp#L2421-L2464) 读取首列再计算行到分区的映射。
+[HashFunctionEvaluator 支持计划](1-row.md#L271-L274) 还需要说明 Row 如何到达 Project。当前 [Operator](../../bolt/exec/Operator.h#L233-L249) 通过 RowVectorPtr 交接，[分区投影示例](../../bolt/exec/tests/AggBasic.cpp#L250-L269) 生成 `spark_hash(id) AS pid`，[Spark Hash](../../bolt/functions/sparksql/Hash.cpp#L1164-L1217) 有直接使用 DecodedVector 的路径。[Shuffle Writer](../../bolt/shuffle/sparksql/BoltShuffleWriter.cpp#L2421-L2464) 读取首列再计算行到分区的映射。
 
-可沿用 [CompositeRowVector](CompositeRowVector.md) 的部分列物化思路，输出批次持有逻辑 schema、Segment 和所需 pin。支持 Tuple 的 hash、writer 和 final merge 直接读取 part，不支持的表达式只物化所访问的列，普通算子保留完整 RowVector 回退。新版设计已经移除早期的 TupleViewVector 示例，无需把该旧接口当作现有实现。
+可沿用 [CompositeRowVector](CompositeRowVector.md) 的部分列物化思路，输出批次持有逻辑 schema、Segment 和所需 pin。支持 Row 的 hash、writer 和 final merge 直接读取 part，不支持的表达式只物化所访问的列，普通算子保留完整 RowVector 回退。新版设计已经移除早期的 RowViewVector 示例，无需把该旧接口当作现有实现。
 
-逐行对比分区号，覆盖多字段顺序、hash 算法、seed、NULL、正负零、NaN、字符串内容、selection、重复和重排行。HashTable 的内部 hash 或 normalized key 不能直接代替 Spark 分区表达式。[Vector 的 0 表示 NULL](../../bolt/common/base/Nulls.h#L38-L52)，Tuple 的 1 表示 NULL，物化时要同时转换位值和位置。
+逐行对比分区号，覆盖多字段顺序、hash 算法、seed、NULL、正负零、NaN、字符串内容、selection、重复和重排行。HashTable 的内部 hash 或 normalized key 不能直接代替 Spark 分区表达式。[Vector 的 0 表示 NULL](../../bolt/common/base/Nulls.h#L38-L52)，Row 的 1 表示 NULL，物化时要同时转换位值和位置。
 
 ## 13. 分配器与内存仲裁
 
@@ -261,7 +261,7 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 
 ## 14. 复用范围与建议接口
 
-| Tuple 组件 | 可以复用或参考的 Bolt 实现 | 需要补充的部分 |
+| Row 组件 | 可以复用或参考的 Bolt 实现 | 需要补充的部分 |
 | --- | --- | --- |
 | Layout | [layoutGroup](../../bolt/exec/RowContainer.cpp#L94-L152)、[BmRowLayout](../../bolt/exec/bm/BmRowLayout.cpp#L65-L156) | 独立 layout 计算，描述分散 bitmap，BM schema 同步更新 |
 | Segment 和 Block | [SegmentData、BlockRef](../../bolt/exec/bm/BmSegmentTypes.h#L59-L98) | 稳定 ID、跨 chunk 的切片及共享依赖 |
@@ -269,17 +269,17 @@ Reducer 0   Map 0 的 P0 流 + Map 1 的 P0 流
 | 重载与重定位 | [BmRowBlockLoader](../../bolt/exec/bm/BmRowBlockLoader.cpp#L56-L138)、[BmStringViewRebaser](../../bolt/exec/bm/BmStringViewRebaser.h#L88-L143) | 选择按 part 修复或解析相对 offset |
 | 读批次和释放 | [读取会话](../../bolt/exec/bm/BmRowContainerRead.h#L62-L84)、[releaseChunkBlocks](../../bolt/exec/bm/BmSegmentCollectionRelease.cpp#L21-L36) | 下游独立保活、跨 chunk 共享块的最后引用判断 |
 
-建议将布局和存储的公共逻辑放入可供两边使用的底层模块，Aggregate、Operator、Shuffle 适配留在各自模块。避免 `bolt/tuple` 反向依赖整个 `bolt_exec`。以下是单 heap 方案的运行时示意，文件编码独立定义。
+建议将布局和存储的公共逻辑放入可供两边使用的底层模块，Aggregate、Operator、Shuffle 适配留在各自模块。避免 `bolt/row` 反向依赖整个 `bolt_exec`。以下是单 heap 方案的运行时示意，文件编码独立定义。
 
 ```cpp
-struct TupleBlock {
+struct RowBlock {
   uint32_t id;
   std::shared_ptr<memory::bm::BlockHandle> block;
   uint32_t capacity;
   uint32_t used;
 };
 
-struct TupleChunkPart {
+struct RowChunkPart {
   uint32_t rowBlockId;
   uint32_t rowOffset;
   uint32_t rowCount;
@@ -288,7 +288,7 @@ struct TupleChunkPart {
   uint32_t heapSize;
 };
 
-struct TupleChunk {
+struct RowChunk {
   uint32_t firstPart;
   uint32_t partCount;
   uint32_t rowCount;
@@ -296,12 +296,12 @@ struct TupleChunk {
 ```
 
 ```text
-TupleMetadata   逻辑类型、物理布局、可选的聚合状态描述
-TupleSegment    持有 manager、metadata、逻辑块、chunks 和 parts
-TupleWriter     decode → 预计算大小 → 预留 → scatter → seal
-TupleReader     定位 part → pin → 解析或修复引用 → 扫描
-PinnedTupleChunk 持有 Segment 及该批次所有必要的 pin
-TupleFileWriter / TupleFileReader   编码、校验、独立恢复
+RowMetadata   逻辑类型、物理布局、可选的聚合状态描述
+RowSegment    持有 manager、metadata、逻辑块、chunks 和 parts
+RowWriter     decode → 预计算大小 → 预留 → scatter → seal
+RowReader     定位 part → pin → 解析或修复引用 → 扫描
+PinnedRowChunk 持有 Segment 及该批次所有必要的 pin
+RowFileWriter / RowFileReader   编码、校验、独立恢复
 ```
 
 建议一个 Segment 依次经历 `Appending → Sealed → Released`。追加期限定单 writer，封存后逻辑内容与布局固定，读取期间可有多个存活批次。pin 和驻留状态按块管理。若需要原地修复派生指针，使用独立同步和 dirty 协议。最后一个读者释放后允许 unpin，最后一个逻辑依赖消失后允许释放块。
@@ -316,9 +316,9 @@ TupleFileWriter / TupleFileReader   编码、校验、独立恢复
 | B | Grouped | HashStringAllocator | Columnar |
 | C | Grouped | Monotonic | Columnar |
 | D | Grouped | Monotonic | CompositeRowVector |
-| E | Tuple | BM-backed | Tuple |
+| E | Row | BM-backed | Row |
 
-A/B 比较布局，B/C 比较字符串分配，C/D 比较 Composite 路径，E 与 C、D 比较端到端净收益。若要进一步分离 BM 与传输编码影响，增加相同 Tuple 存储、输出物化为列的对照。使用相同输入、分区数、并行度和内存预算。
+A/B 比较布局，B/C 比较字符串分配，C/D 比较 Composite 路径，E 与 C、D 比较端到端净收益。若要进一步分离 BM 与传输编码影响，增加相同 Row 存储、输出物化为列的对照。使用相同输入、分区数、并行度和内存预算。
 
 - 布局与分离策略观察固定行宽、padding、初始化时间、cycles/row、LLC misses、probe 吞吐。
 - 内存观察有效与预留字节、峰值、已 pin 和可回收字节。保留下游旧批次，测量生产者继续输出时的峰值。
@@ -329,15 +329,15 @@ A/B 比较布局，B/C 比较字符串分配，C/D 比较 Composite 路径，E �
 
 ## 16. 第一阶段验收与后续顺序
 
-[原计划](1-tuple.md#L277-L285) 先不改算子。建议把验收从写出文件扩展到完整往返，验证读端不依赖发送端地址。
+[原计划](1-row.md#L277-L285) 先不改算子。建议把验收从写出文件扩展到完整往返，验证读端不依赖发送端地址。
 
 ```text
-多个 RowVector → TupleWriter → TupleSegment
+多个 RowVector → RowWriter → RowSegment
                                  ├── 直接扫描并比对
                                  ├── 多轮 unpin / reclaim / repin 并比对
-                                 └── TupleFileWriter → 文件
+                                 └── RowFileWriter → 文件
 销毁输入向量、旧 Segment、writer 和全部旧 pin
-文件 → TupleFileReader → 新 Segment → RowVector → 独立重建期望值并逐列比对
+文件 → RowFileReader → 新 Segment → RowVector → 独立重建期望值并逐列比对
 ```
 
 采用原设计的 4 个 BIGINT、4 个 VARCHAR、4 个 DOUBLE，分别指定 0、4、8、12 个 key。期望值可从固定种子重新生成，避免测试本身保留原字符串 buffer。
@@ -370,9 +370,9 @@ A/B 比较布局，B/C 比较字符串分配，C/D 比较 Composite 路径，E �
 | 1 | Layout、Segment、Chunk、Part | 多批次写入和扫描正确 |
 | 2 | VARCHAR、heap 规划、pin 生命周期 | 多轮迁移和共享块释放正确 |
 | 3 | 独立文件读写 | 销毁原始对象后完整往返 |
-| 4 | Tuple 分区哈希和独立帧 | 逐行分区号与原路径一致，按流独立读取 |
+| 4 | Row 分区哈希和独立帧 | 逐行分区号与原路径一致，按流独立读取 |
 | 5 | Partial → Shuffle → Final | SUM、AVG 及 NULL 语义与原路径一致 |
 | 6 | 内存仲裁和逐批移交 | 有限内存下持续推进，峰值和写放大可解释 |
 | 7 | 分离布局、变长状态及更多算子 | 由正确性结果及端到端 benchmark 决定启用范围 |
 
-前三项可以作为不改算子的首个实现范围。当前评审完成了源码核对和布局候选枚举。文中的 Tuple 测试、并发验证和性能测量均为后续验收计划，尚未运行 C++ 测试或 benchmark。
+前三项可以作为不改算子的首个实现范围。当前评审完成了源码核对和布局候选枚举。文中的 Row 测试、并发验证和性能测量均为后续验收计划，尚未运行 C++ 测试或 benchmark。

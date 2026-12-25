@@ -117,7 +117,6 @@ function(bolt_add_library target_name)
     "common"
     "vector"
     "row"
-    "tuple"
     "serializers"
     "version"
   )
@@ -222,9 +221,6 @@ add_subdirectory(serializers)
 add_subdirectory(type)
 add_subdirectory(vector)
 add_subdirectory(row)
-if(NOT BOLT_BUILD_MINIMAL)
-  add_subdirectory(tuple)
-endif()
 add_subdirectory(version)
 if(${BOLT_ENABLE_SPARK_COMPATIBLE})
   add_subdirectory(shuffle)

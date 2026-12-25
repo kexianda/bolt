@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-#include "bolt/tuple/TuplesFile.h"
+#include "bolt/row/RowsFile.h"
 
-#include "bolt/tuple/TupleComplex.h"
+#include "bolt/row/RowComplex.h"
 
 #include <fstream>
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 namespace {
 
 constexpr uint64_t kMagicVersion = 0x1812251605080001;
@@ -48,8 +48,7 @@ void writeName(std::ostream& out, const std::string& name) {
 std::string readName(std::istream& in, uint64_t end) {
   const auto length = get<uint64_t>(in);
   const uint64_t pos = in.tellg();
-  BOLT_USER_CHECK(
-      pos <= end && length <= end - pos, "Invalid tuple column name");
+  BOLT_USER_CHECK(pos <= end && length <= end - pos, "Invalid row column name");
   std::string name(length, char{0});
   in.read(name.data(), length);
   return name;
@@ -72,7 +71,7 @@ void writeType(std::ostream& out, const Type& type) {
       const auto registered = getType(type.name(), {});
       BOLT_USER_CHECK(
           type.parameters().empty() && registered && type == *registered,
-          "Unsupported tuple logical type {}",
+          "Unsupported row logical type {}",
           type.toString());
     }
     return;
@@ -90,7 +89,7 @@ void writeType(std::ostream& out, const Type& type) {
 }
 
 TypePtr readType(std::istream& in, uint64_t end, uint32_t depth) {
-  BOLT_USER_CHECK_LE(depth, 64, "Tuple nesting too deep");
+  BOLT_USER_CHECK_LE(depth, 64, "Row nesting too deep");
   const auto tag = get<uint8_t>(in);
   if (tag == kLogicalType) {
     const auto name = readName(in, end);
@@ -102,7 +101,7 @@ TypePtr readType(std::istream& in, uint64_t end, uint32_t depth) {
     auto type = getType(name, {});
     BOLT_USER_CHECK(
         type && isLogicalType(*type) && type->parameters().empty(),
-        "Unknown tuple logical type {}",
+        "Unknown row logical type {}",
         name);
     return type;
   }
@@ -127,7 +126,7 @@ TypePtr readType(std::istream& in, uint64_t end, uint32_t depth) {
   return createScalarType(kind);
 }
 
-void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
+void writeFooter(std::ostream& out, const RowsFileFooter& footer) {
   const uint64_t start = out.tellp();
   const auto& meta = *footer.metadata;
   put(out, kMagicVersion);
@@ -172,12 +171,12 @@ void writeFooter(std::ostream& out, const TuplesFileFooter& footer) {
   put(out, start);
 }
 
-TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
-  TuplesFileFooter footer;
+RowsFileFooter readFooter(std::istream& in, uint64_t end) {
+  RowsFileFooter footer;
   const auto version = get<uint64_t>(in);
-  BOLT_USER_CHECK_EQ(version, kMagicVersion, "Unsupported TuplesFile");
-  TupleOptions options;
-  options.complexFormat = static_cast<TupleComplexFormat>(get<uint8_t>(in));
+  BOLT_USER_CHECK_EQ(version, kMagicVersion, "Unsupported RowsFile");
+  RowOptions options;
+  options.complexFormat = static_cast<RowComplexFormat>(get<uint8_t>(in));
   const auto stride = get<uint32_t>(in);
   options.numKeys = get<uint32_t>(in);
   options.hasProbedFlag = get<uint8_t>(in);
@@ -193,7 +192,7 @@ TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
   for (auto n = get<uint64_t>(in); n; --n) {
     options.accumulators.push_back({get<uint32_t>(in), get<uint32_t>(in)});
   }
-  footer.metadata = std::make_shared<TupleMetadata>(
+  footer.metadata = std::make_shared<RowMetadata>(
       ROW(std::move(names), std::move(types)), std::move(options));
   BOLT_USER_CHECK_EQ(stride, footer.metadata->layout.rowStride);
   for (auto* offsets : {&footer.rowBlockOffsets, &footer.heapBlockOffsets}) {
@@ -214,7 +213,7 @@ TuplesFileFooter readFooter(std::istream& in, uint64_t end) {
          get<uint32_t>(in),
          get<uint64_t>(in)});
   }
-  BOLT_USER_CHECK_EQ(uint64_t(in.tellg()), end, "Invalid tuple footer size");
+  BOLT_USER_CHECK_EQ(uint64_t(in.tellg()), end, "Invalid row footer size");
   return footer;
 }
 
@@ -251,7 +250,7 @@ struct BlockCursor {
   }
 };
 
-void validate(const TuplesFileFooter& footer, uint64_t dataSize) {
+void validate(const RowsFileFooter& footer, uint64_t dataSize) {
   BlockCursor rows{footer.rowBlockOffsets};
   BlockCursor heaps{footer.heapBlockOffsets};
   const uint64_t stride = footer.metadata->layout.rowStride;
@@ -282,8 +281,8 @@ void validate(const TuplesFileFooter& footer, uint64_t dataSize) {
 // The file stores offsets from the part slice, whereas runtime pointers
 // include the block base and slice offset. Never follow a file address.
 void convertPart(
-    const TupleMetadata& meta,
-    const TupleChunkPart& part,
+    const RowMetadata& meta,
+    const RowChunkPart& part,
     char* rows,
     uintptr_t from,
     uintptr_t to,
@@ -304,7 +303,7 @@ void convertPart(
             BOLT_USER_CHECK_EQ(
                 ref.offset,
                 (from ? part.heapBlockOffset : 0) + cursor,
-                "Invalid tuple collection offset");
+                "Invalid row collection offset");
             if (heap) {
               detail::validateCollection(type, {heap + cursor, ref.size});
             }
@@ -319,11 +318,11 @@ void convertPart(
           }
           BOLT_USER_CHECK_LE(size, INT32_MAX);
           BOLT_USER_CHECK_LE(
-              size, part.heapSize - cursor, "String outside tuple heap");
+              size, part.heapSize - cursor, "String outside row heap");
           const auto stored =
               folly::loadUnaligned<uintptr_t>(value + detail::kPointerOffset);
           BOLT_USER_CHECK_EQ(
-              stored, from + cursor, "Invalid tuple string offset");
+              stored, from + cursor, "Invalid row string offset");
           detail::relocateString(value, from, to);
           cursor += size;
         });
@@ -338,11 +337,11 @@ void convertPart(
 
 } // namespace
 
-void TuplesFile::write(const std::string& path, const TupleSegment& segment) {
+void RowsFile::write(const std::string& path, const RowSegment& segment) {
   std::ofstream out;
   out.exceptions(std::ios::badbit | std::ios::failbit);
   out.open(path, std::ios::binary | std::ios::trunc);
-  TuplesFileFooter footer{
+  RowsFileFooter footer{
       segment.metadata_, {}, {}, segment.chunks_, segment.parts_};
   const auto& layout = footer.metadata->layout;
   std::vector<char> scratch;
@@ -375,10 +374,10 @@ void TuplesFile::write(const std::string& path, const TupleSegment& segment) {
   out.close();
 }
 
-std::unique_ptr<TupleSegment> TuplesFile::read(
+std::unique_ptr<RowSegment> RowsFile::read(
     const std::string& path,
     std::shared_ptr<memory::bm::BufferManager> manager,
-    TupleBlockSizes sizes) {
+    RowBlockSizes sizes) {
   std::ifstream in;
   in.exceptions(std::ios::badbit | std::ios::failbit);
   in.open(path, std::ios::binary | std::ios::ate);
@@ -391,8 +390,7 @@ std::unique_ptr<TupleSegment> TuplesFile::read(
   in.seekg(start);
   auto footer = readFooter(in, end);
   validate(footer, start);
-  auto segment =
-      std::make_unique<TupleSegment>(manager, footer.metadata, sizes);
+  auto segment = std::make_unique<RowSegment>(manager, footer.metadata, sizes);
   segment->chunks_ = std::move(footer.chunks);
   segment->parts_ = std::move(footer.parts);
   in.seekg(0);
@@ -430,4 +428,4 @@ std::unique_ptr<TupleSegment> TuplesFile::read(
   return segment;
 }
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

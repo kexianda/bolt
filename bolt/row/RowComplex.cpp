@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-#include "bolt/tuple/TupleComplex.h"
+#include "bolt/row/RowComplex.h"
 #include "bolt/vector/FlatVector.h"
 
-namespace bytedance::bolt::tuple::detail {
+namespace bytedance::bolt::row::detail {
 
 NestedInput::NestedInput(const DecodedVector& parent) {
   const auto* base = parent.base();
@@ -44,7 +44,7 @@ NestedInput::NestedInput(const DecodedVector& parent) {
 }
 
 uint32_t HeapWriter::reserve(uint64_t size) {
-  BOLT_USER_CHECK_LE(size, UINT32_MAX - position, "Tuple heap overflow");
+  BOLT_USER_CHECK_LE(size, UINT32_MAX - position, "Row heap overflow");
   const auto start = position;
   position += size;
   if (position > limit) {
@@ -195,7 +195,7 @@ void writeCollection(
   const auto* base = input.base()->as<ArrayVectorBase>();
   const auto row = input.index(index);
   const auto n = base->sizeAt(row);
-  BOLT_USER_CHECK_GE(n, 0, "Negative tuple collection size");
+  BOLT_USER_CHECK_GE(n, 0, "Negative row collection size");
   const auto offset = n ? base->offsetAt(row) : 0;
   auto writeChild = [&](uint32_t c) {
     return writeColumn(
@@ -211,7 +211,7 @@ void writeCollection(
     return;
   }
   BOLT_USER_CHECK_LE(
-      uint32_t(n), kMapCountMask, "Tuple map exceeds the 30-bit entry count");
+      uint32_t(n), kMapCountMask, "Row map exceeds the 30-bit entry count");
   const auto start = heap.reserve(kMapHeaderSize);
   const auto keyFlags = writeChild(0);
   heap.put(start + 4, heap.position - start);
@@ -250,12 +250,12 @@ void encodeNested(
     const DecodedVector& input,
     const NestedInput& nested,
     vector_size_t index,
-    const TupleField& field,
-    const TupleLayout* child,
+    const RowField& field,
+    const RowLayout* child,
     char* row,
     HeapWriter& heap) {
   if (input.isNullAt(index)) {
-    BOLT_USER_CHECK(field.null.mask, "Null in non-nullable tuple field");
+    BOLT_USER_CHECK(field.null.mask, "Null in non-nullable row field");
     if (row) {
       field.null.set(row);
     }
@@ -287,14 +287,14 @@ void encodeNested(
   }
 }
 
-} // namespace bytedance::bolt::tuple::detail
+} // namespace bytedance::bolt::row::detail
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 namespace {
 using Bytes = std::string_view;
 
 Bytes take(Bytes& bytes, uint64_t size) {
-  BOLT_USER_CHECK_LE(size, bytes.size(), "Truncated tuple collection");
+  BOLT_USER_CHECK_LE(size, bytes.size(), "Truncated row collection");
   const auto result = bytes.substr(0, size);
   bytes.remove_prefix(size);
   return result;
@@ -305,15 +305,13 @@ uint32_t readWord(Bytes& bytes) {
 }
 } // namespace
 
-TupleColumnView TupleColumnView::fromCollection(
-    const Type& type,
-    Bytes bytes,
-    uint32_t column) {
+RowColumnView
+RowColumnView::fromCollection(const Type& type, Bytes bytes, uint32_t column) {
   BOLT_USER_CHECK(type.isArray() || type.isMap());
   BOLT_USER_CHECK_LT(column, type.size());
   const auto header = readWord(bytes);
   if (type.isArray()) {
-    return TupleColumnView(
+    return RowColumnView(
         type.childAt(0),
         bytes,
         header & ~detail::kArrayHasNulls,
@@ -327,11 +325,11 @@ TupleColumnView TupleColumnView::fromCollection(
   if (!column) {
     bytes = keys;
   }
-  return TupleColumnView(
+  return RowColumnView(
       type.childAt(column), bytes, count, (flags >> column) & 1);
 }
 
-TupleColumnView::TupleColumnView(
+RowColumnView::RowColumnView(
     const TypePtr& columnType,
     Bytes bytes,
     uint32_t size,
@@ -363,42 +361,42 @@ TupleColumnView::TupleColumnView(
       folly::loadUnaligned<uint32_t>(table_.data() + count * 4), data_.size());
 }
 
-bool TupleColumnView::isNullAt(uint32_t index) const {
+bool RowColumnView::isNullAt(uint32_t index) const {
   BOLT_USER_CHECK_LT(index, size_);
   return !bitmap_.empty() && (bitmap_[index / 8] & (1u << (index % 8)));
 }
 
-Bytes TupleColumnView::slice(uint32_t index) const {
+Bytes RowColumnView::slice(uint32_t index) const {
   auto* entry = table_.data() + index * sizeof(uint32_t);
   auto start = folly::loadUnaligned<uint32_t>(entry);
   auto end = folly::loadUnaligned<uint32_t>(entry + 4);
-  BOLT_USER_CHECK_LE(start, end, "Invalid tuple element offset");
+  BOLT_USER_CHECK_LE(start, end, "Invalid row element offset");
   BOLT_USER_CHECK_LE(end, data_.size());
   return data_.substr(start, end - start);
 }
 
-TupleColumnView TupleColumnView::childAt(uint32_t column) const {
+RowColumnView RowColumnView::childAt(uint32_t column) const {
   BOLT_USER_CHECK(type_->isRow());
   BOLT_USER_CHECK_LT(column, type_->size());
   auto bytes = slice(column);
   auto flags = readWord(bytes);
-  return TupleColumnView(type_->childAt(column), bytes, size_, flags);
+  return RowColumnView(type_->childAt(column), bytes, size_, flags);
 }
 
-TupleColumnView TupleColumnView::collectionAt(uint32_t index, uint32_t column)
+RowColumnView RowColumnView::collectionAt(uint32_t index, uint32_t column)
     const {
   BOLT_USER_CHECK(type_->isArray() || type_->isMap());
   BOLT_USER_CHECK(!isNullAt(index));
   return fromCollection(*type_, slice(index), column);
 }
 
-Bytes TupleColumnView::bytesAt(uint32_t index) const {
+Bytes RowColumnView::bytesAt(uint32_t index) const {
   BOLT_USER_CHECK(!type_->isRow());
   BOLT_USER_CHECK_LT(index, size_);
   return width_ ? data_.substr(uint64_t(index) * width_, width_) : slice(index);
 }
 
-TupleColumnView PinnedTuplePart::collectionColumn(
+RowColumnView PinnedRowPart::collectionColumn(
     const Type& type,
     HeapRef ref,
     uint32_t column) const {
@@ -406,12 +404,12 @@ TupleColumnView PinnedTuplePart::collectionColumn(
   BOLT_USER_CHECK_LE(
       uint64_t(ref.offset) + ref.size, part_.heapBlockOffset + part_.heapSize);
   BOLT_USER_CHECK(heap_.valid());
-  return TupleColumnView::fromCollection(
+  return RowColumnView::fromCollection(
       type, {heapBase() + ref.offset, ref.size}, column);
 }
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row
 
-namespace bytedance::bolt::tuple::detail {
+namespace bytedance::bolt::row::detail {
 namespace {
 template <TypeKind Kind>
 void readScalar(BaseVector& output, vector_size_t index, const char* data) {
@@ -430,7 +428,7 @@ template <TypeKind Kind>
 void readFixed(
     BaseVector& output,
     vector_size_t first,
-    const TupleColumnView& column) {
+    const RowColumnView& column) {
   for (uint32_t i = 0; i < column.size(); ++i) {
     if (column.isNullAt(i)) {
       output.setNull(first + i, true);
@@ -445,7 +443,7 @@ void readCollection(const Type&, Bytes, BaseVector*, vector_size_t);
 // A null output walks and validates every section of a file without
 // allocating vectors. A pinned consumer can also project individual fields.
 void readColumn(
-    const TupleColumnView& column,
+    const RowColumnView& column,
     BaseVector* output,
     vector_size_t first) {
   const auto& type = column.type();
@@ -496,7 +494,7 @@ void readCollection(
     BaseVector* output,
     vector_size_t index) {
   for (uint32_t c = 0; c < type.size(); ++c) {
-    auto column = TupleColumnView::fromCollection(type, bytes, c);
+    auto column = RowColumnView::fromCollection(type, bytes, c);
     BaseVector* child = nullptr;
     vector_size_t first = 0;
     if (output) {
@@ -526,8 +524,8 @@ void validateCollection(const Type& type, std::string_view bytes) {
 void gatherNested(
     BaseVector& output,
     vector_size_t index,
-    const TupleField& field,
-    const TupleLayout* child,
+    const RowField& field,
+    const RowLayout* child,
     const char* row,
     const char* heapBase) {
   if (field.null.test(row)) {
@@ -556,14 +554,14 @@ void gatherNested(
   }
 }
 
-} // namespace bytedance::bolt::tuple::detail
+} // namespace bytedance::bolt::row::detail
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 
-VectorPtr TupleColumnView::toVector(memory::MemoryPool* pool) const {
+VectorPtr RowColumnView::toVector(memory::MemoryPool* pool) const {
   auto result = BaseVector::create(type_, size_, pool);
   detail::readColumn(*this, result.get(), 0);
   return result;
 }
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

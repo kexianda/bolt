@@ -18,15 +18,15 @@
 
 #include "bolt/type/Type.h"
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 
-// Stored as one byte in every TuplesFile footer.
-enum class TupleComplexFormat : uint8_t {
+// Stored as one byte in every RowsFile footer.
+enum class RowComplexFormat : uint8_t {
   kNormal = 0,
   kDenseRow = 1,
 };
 
-struct TupleOptions {
+struct RowOptions {
   struct Accumulator {
     uint32_t size;
     uint32_t alignment;
@@ -38,10 +38,10 @@ struct TupleOptions {
   std::vector<Accumulator> accumulators;
   bool hasProbedFlag{false};
   bool hasNext{false};
-  TupleComplexFormat complexFormat{TupleComplexFormat::kNormal};
+  RowComplexFormat complexFormat{RowComplexFormat::kNormal};
 };
 
-struct TupleBit {
+struct RowBit {
   uint32_t offset{0};
   uint8_t mask{0};
 
@@ -54,9 +54,9 @@ struct TupleBit {
   }
 };
 
-struct TupleField {
+struct RowField {
   uint32_t offset;
-  TupleBit null;
+  RowBit null;
 };
 
 struct HeapRef {
@@ -64,35 +64,35 @@ struct HeapRef {
   uint32_t size;
 };
 
-struct TupleLayout {
-  TupleLayout(const RowType& type, const TupleOptions& options);
+struct RowLayout {
+  RowLayout(const RowType& type, const RowOptions& options);
 
   // Indexed by logical input column, even when states precede dependents.
-  std::vector<TupleField> columns;
+  std::vector<RowField> columns;
   // Non-null only for inline ROW fields. Collection children live on heap.
-  std::vector<std::shared_ptr<const TupleLayout>> childLayouts;
-  TupleComplexFormat complexFormat;
+  std::vector<std::shared_ptr<const RowLayout>> childLayouts;
+  RowComplexFormat complexFormat;
   bool hasComplex{false};
   bool hasStringPointers{false};
-  std::vector<TupleField> accumulators;
+  std::vector<RowField> accumulators;
   std::vector<uint32_t> variableColumns;
-  TupleBit freeFlag;
-  TupleBit probedFlag;
+  RowBit freeFlag;
+  RowBit probedFlag;
   std::optional<uint32_t> nextOffset;
   std::optional<uint32_t> rowHeapSizeOffset;
   uint32_t alignment{1};
   uint32_t rowStride;
 
  private:
-  TupleLayout(const RowType& type, const TupleOptions& options, bool nested);
+  RowLayout(const RowType& type, const RowOptions& options, bool nested);
 };
 
-struct TupleMetadata {
-  explicit TupleMetadata(RowTypePtr type, TupleOptions options = {});
+struct RowMetadata {
+  explicit RowMetadata(RowTypePtr type, RowOptions options = {});
 
   const RowTypePtr type;
-  const TupleOptions options;
-  const TupleLayout layout;
+  const RowOptions options;
+  const RowLayout layout;
 };
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

@@ -40,3 +40,12 @@ target_link_libraries(
     Folly::folly
     bolt_gtest_main
 )
+
+if(NOT BOLT_BUILD_MINIMAL)
+  add_executable(bolt_new_row_test RowTest.cpp)
+  target_link_libraries(bolt_new_row_test PRIVATE bolt_gtest_main)
+  if(BOLT_ENABLE_PRESTO_FUNCTIONS)
+    target_compile_definitions(bolt_new_row_test PRIVATE BOLT_ROW_TEST_PRESTO_TYPES)
+  endif()
+  add_test(NAME bolt_new_row_test COMMAND bolt_new_row_test)
+endif()

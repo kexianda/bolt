@@ -1,4 +1,4 @@
-bolt::Tuple: 新的行数据结构
+# Bolt Row 设计
 
 ## 动机和设计思路
 
@@ -22,7 +22,7 @@ Sort/Agg/Join/Windows等算子，逻辑上就是基于行的，按行计算是�
 - 通过unswizzling和复杂类型编码， partitioning/shuffle 可以不做序列化
 
 
-## Tuple Memory Layout Design
+## Row Memory Layout Design
 
 Memory Layout调整是为了解决前面提到的问题
 - 1. cache-friendly问题：
@@ -44,7 +44,7 @@ Memory Layout:
 - keys 或 payload（accumulators / dependent columns）都按最多 8 个字段分组。每组使用一个 byte 存放 null bits。
 - 如果分组内有alignment padding，把null bits byte放到alignment padding内。
   没有可用 padding 时，插入一个 null byte，使它到组内所有字段的 byte distance 之和最小。
-- Tuple 的free flag 和可选 probed bit 位于 keys 的最后一个bitmap 的后面，如果byte够用，复用，不够增加一个byte。
+- Row 的 free flag 和可选 probed bit 位于 keys 的最后一个bitmap 的后面，如果byte够用，复用，不够增加一个byte。
 - 把[next same-key row]放到 keys 的最后一个bitmap 的后面。
 
 
@@ -94,7 +94,7 @@ D(b) = sum(abs(b - offset[i])), 0 <= i < groupFieldCount
 
 #### 布局算法
 
-布局在 TupleLayout 构造时计算，运行时通过预先生成的 offset / mask 访问字段。
+布局在 RowLayout 构造时计算，运行时通过预先生成的 offset / mask 访问字段。
 按物理顺序处理各组，使用该组实际起始 offset 进行计算。
 以下算法求每组在给定起始位置下的最优位置，不承诺整行布局的全局最优。
 
@@ -102,7 +102,7 @@ D(b) = sum(abs(b - offset[i])), 0 <= i < groupFieldCount
 
 使用原有字段顺序、宽度和 alignment，计算字段 offset 以及可复用的 padding 区间。
 
-padding 必须由 TupleLayout 统一管理：
+padding 必须由 RowLayout 统一管理：
 
 - accumulator 内部的 padding 属于 accumulator，不能直接复用。
 - 组间 alignment padding 必须有唯一归属，不能被相邻两组重复使用。
@@ -152,15 +152,15 @@ offset      0   8  16  24  32  33  41  49  57
 需要按重新对齐后的布局计算距离与空间开销。
 
 
-### 复杂类型在Tuple里的编码
+### 复杂类型在 Row 里的编码
 
-复杂类型存储在Tuple中，不用目前bolt中的序列化方式。
+Row 对复杂类型采用以下布局。
 - 采用类似duckdb的方案，目的是方便算子直接按行计算。 但是避免嵌套类型的unswizzling，嵌套类型直接使用offset。
 - 对于 join算子，不参与计算的部分，可以考虑复用bolt中的 DenseRow的压缩编码方式。
 
-通过 `TupleOptions::complexFormat` 选择整个物理布局的复杂类型编码，[TupleLayout](../../bolt/tuple/TupleLayout.h) 在 `complexFormat` 中记录该选择。
-默认值 `TupleComplexFormat::kNormal` 使用下文布局。`kDenseRow` 为每个复杂字段预留一个 HeapRef，
-目前仅支持布局描述，创建含 DenseRow 复杂字段的 TupleSegment 时会明确报错。
+通过 `RowOptions::complexFormat` 选择整个物理布局的复杂类型编码，[RowLayout](../../bolt/row/RowLayout.h) 在 `complexFormat` 中记录该选择。
+默认值 `RowComplexFormat::kNormal` 使用下文布局。`kDenseRow` 为每个复杂字段预留一个 HeapRef，
+目前仅支持布局描述，创建含 DenseRow 复杂字段的 RowSegment 时会明确报错。
 
 核心规则是 **ROW 内联，集合外置，集合内部按子列连续存放**。
 
@@ -169,7 +169,7 @@ offset      0   8  16  24  32  33  41  49  57
 两者都将 STRUCT 的固定部分递归内联，将列表内容写入 heap，并在列表内部按 STRUCT 的子字段分列。
 下面按后文订单示例列出物理编码的差异。
 
-| 位置 | DuckDB TupleData | Bolt Tuple 设计 | 对读取和空间的影响 |
+| 位置 | DuckDB TupleData | Bolt Row 设计 | 对读取和空间的影响 |
 | --- | --- | --- | --- |
 | 行内 ROW，如 shipping | 每层可空布局在开头集中存放有效位图，普通字段紧凑排列 | 每层按最多 8 个字段分组，NULL 位靠近字段，沿用组内对齐规则 | 两者的子字段偏移都能预计算，具体偏移和行宽不同 |
 | 行内集合入口 | 存指向 heap 的原生指针，LIST 节点以 64 位元素数开头 | 存 8 B HeapRef，含 32 位块内偏移和 32 位字节数。ARRAY 和 MAP 都把位图标志放入元素数的高位 | ARRAY 头占 4 B，MAP 头占 8 B。两者的元素数分别占 31 位和 30 位 |
@@ -228,7 +228,7 @@ payments          HeapRef{136, 16} ─────────────► [1
                                                   [140, 152)  int32[3] = [100, 200, 325]
 rowHeapSize       152
 ```
-`shipping` 直接内连到tuple里。
+`shipping` 的固定部分直接内联到 Row Block。
 tags 在行内只占一个 8 B 的 HeapRef，引用整个数组节点。四个元素共享一张偏移表和一个字符串数据区。
 payments 是 ARRAY(INTEGER)，三个定宽元素紧跟在 4 B 数组头之后，无需偏移表。
 本行的 `rowHeapSize = 22 + 30 + 49 + 35 + 16 = 152 B`。
@@ -311,7 +311,7 @@ MAP(K,V)            [header | valueSectionOffset] [keys column] [values column]
 ARRAY(ARRAY(T))     [header] [bitmap? | offsets[N+1] | ARRAY(T) nodes]
 ```
 
-子列按以下规则递归编码。所有表项均为 uint32_t，槽宽遵循当前 Tuple 的标量 ABI。
+子列按以下规则递归编码。所有表项均为 uint32_t，槽宽遵循当前 Row 的标量 ABI。
 
 - **NULL 位图**。有 NULL 时写入 ⌈N / 8⌉ 字节，第 i 项对应第 `i / 8` 字节的 `1 << (i % 8)`，置 1 表示 NULL。
   无位图时所有有效父位置下的元素均非 NULL。未使用的位和 padding 写零。
@@ -451,16 +451,16 @@ rowHeapSize = 311
 - **Option A**。在行临时区预留头部和表，写完子区段后回填偏移和长度。扩容期间只保存相对位置。
   整行搬到目标切片后，将行内集合引用加上目标行切片的块内起点，并恢复非内联 StringView。
 - **读取**。沿字段路径先检查各级 NULL 位，再按固定槽或 HeapRef 定位。集合视图提供 count、按下标读取、
-  子列视图和顺序遍历。[PinnedTuplePart::collectionColumn](../../bolt/tuple/TupleSegment.h) 按 HeapRef 获取数组元素列或 MAP 的键列、值列。
-  TupleColumnView 通过 isNullAt、bytesAt、childAt 和 collectionAt 访问具体值。借用底层数据期间需保留 pin。
+  子列视图和顺序遍历。[PinnedRowPart::collectionColumn](../../bolt/row/RowSegment.h) 按 HeapRef 获取数组元素列或 MAP 的键列、值列。
+  RowColumnView 通过 isNullAt、bytesAt、childAt 和 collectionAt 访问具体值。借用底层数据期间需保留 pin。
 
 计长和偏移运算使用经溢出检查的宽整数，包括 N+1、槽宽乘法和区段末尾。写入前检查 uint32_t、
 Bolt 向量长度及分配上限。普通块放不下时按整行申请大块，超过可表示范围则明确报错，不截断或拆行。
 
 
-#### Tuple 转 Vector
+#### Row 转 Vector
 
-[TupleSegment::toVector](../../bolt/tuple/TupleSegment.cpp) 将一个 chunk 还原为独立的 RowVector。
+[RowSegment::toVector](../../bolt/row/RowSegment.cpp) 将一个 chunk 还原为独立的 RowVector。
 行号相对整个 chunk，SelectivityVector 的大小须与 chunk 行数相同。选中行按原顺序紧凑输出。
 列号按逻辑 schema 从 0 开始，空列列表表示全部列。仅解码指定的列，保留字段名和嵌套类型。
 
@@ -473,7 +473,7 @@ auto batch = segment.toVector(chunkIndex, pool, &selectedRows, columns);
 逐个 part 处理，跳过未选中任何行的 part。当前 part 的入选行共用一份下标，全部入选时按固定步长读取。
 遇到 ROW 递归填充子列，ARRAY 和 MAP 还原父级 offsets、sizes 及子向量，保留 NULL 与空集合的区别。
 
-只需要某个集合内的一列时，可直接调用 [TupleColumnView::toVector](../../bolt/tuple/TupleComplex.cpp)。
+只需要某个集合内的一列时，可直接调用 [RowColumnView::toVector](../../bolt/row/RowComplex.cpp)。
 例如已检查 items 非 NULL 并取得其 HeapRef 后，以下代码生成该订单所有商品数量的 INTEGER 向量。
 
 ```cpp
@@ -481,33 +481,32 @@ auto items = pin.collectionColumn(*itemsType, itemsRef);
 auto quantities = items.childAt(1).toVector(pool);
 ```
 
-两种接口都会复制变长数据到输出向量。返回后可以释放 pin 和 TupleSegment，输出向量使用的内存池需保持有效。
+两种接口都会复制变长数据到输出向量。返回后可以释放 pin 和 RowSegment，输出向量使用的内存池需保持有效。
 
 ### Keys / Payload 分离
 - 好处：
 在Join / Sort 等算子中， keys 的访问次数往往是远远大于 payload的访问次数
 keys在内存布局中，局部性更好，增加CPU Cache命中率。
 
-namespace 是 bytedance::bolt
-文件路径是 bolt/tuple/
+代码位于 `bolt/row/`，命名空间为 `bytedance::bolt::row`，库目标为 `bolt_row`。
 
-bolt::tuple::TupleChunk  对应duckdb::TupleDataChunk
-bolt::tuple::TupleChunkPart 对应duckdb::TupleDataChunkPart
+- `bolt::row::RowChunk` 对应 `duckdb::TupleDataChunk`。
+- `bolt::row::RowChunkPart` 对应 `duckdb::TupleDataChunkPart`。
 
-算子决定何时追加、扫描和释放数据，TupleSegment 管理逻辑块，读写批次持有访问期间所需的 pin。
+算子决定何时追加、扫描和释放数据，RowSegment 管理逻辑块，读写批次持有访问期间所需的 pin。
 
-## Tuple的内存分配与地址重定位（unswizzling）
+## Row 的内存分配与地址重定位（unswizzling）
 
 ### 设计决策
 
-两种写入路径均按完整行切分 TupleChunkPart。默认路径 B 先计算每行 heap 大小，再按列写入。
+两种写入路径均按完整行切分 RowChunkPart。默认路径 B 先计算每行 heap 大小，再按列写入。
 路径 A 在逐行编码后得到实际大小。每个 part 对应一个 row block 中的一段连续行，
 以及至多一个 heap block 中的一段连续数据。一个 chunk 可以包含多个 part。
 
 不采用bmRowContainer的实现，因为该实现里需要为每个非内联指针查找所属区间。设 H 为该 chunk 中基址发生变化的 heap block 数，
-单个指针最坏需要 O(H) 次比较。Tuple 通过 part 直接确定所属块，每个指针的修复为 O(1)。
+单个指针最坏需要 O(H) 次比较。Row 通过 part 直接确定所属块，每个指针的修复为 O(1)。
 
-以下约束适用于每个物理 TupleSegment。分离存放的 key 和 payload 各自遵守这些约束。
+以下约束适用于每个物理 RowSegment。分离存放的 key 和 payload 各自遵守这些约束。
 
 - 每行恰好属于一个 part。行的固定区不跨 row block，行外数据不跨 heap block。
 - 同一行的行外数据按字段写入顺序连续排列，同一 part 的各行按行号连续排列。
@@ -523,8 +522,8 @@ bolt::tuple::TupleChunkPart 对应duckdb::TupleDataChunkPart
 
 #### Option A 按行写入
 
-构造 `TupleSegment(manager, metadata, sizes, TupleWriteMode::kRow)` 选择
-[按行写入](../../bolt/tuple/TupleRowWriter.cpp)。每行先写入固定区，外部字符串依次写入
+构造 `RowSegment(manager, metadata, sizes, RowWriteMode::kRow)` 选择
+[按行写入](../../bolt/row/RowWriter.cpp)。每行先写入固定区，外部字符串依次写入
 Segment 复用的临时缓冲区，无需单独扫描长度。首次遇到外部数据时通过 MemoryPool
 分配至少 256 KiB，容量不足时按两倍递增到能容纳所需数据，再调用 `reallocate`。
 行内指针槽暂存缓冲区内的偏移，扩容移动地址不会影响之前的字段。
@@ -540,7 +539,7 @@ Segment 复用的临时缓冲区，无需单独扫描长度。首次遇到外部
 
 #### Option B 按列写入
 
-构造时省略写入模式或指定 `TupleWriteMode::kColumn` 选择[按列写入](../../bolt/tuple/TupleSegment.cpp)。
+构造时省略写入模式或指定 `RowWriteMode::kColumn` 选择[按列写入](../../bolt/row/RowSegment.cpp)。
 沿用 DuckDB 的 [ComputeHeapSizes → Build → Scatter]
 顺序。三个阶段使用同一组逻辑行号和 selection。
 
@@ -581,7 +580,7 @@ offset       0              256 KiB        512 KiB          1536 KiB
 
 #### A 与 B 的写入性能
 
-[TupleAppendBenchmark](../../bolt/tuple/benchmarks/TupleAppendBenchmark.cpp) 在 Intel Xeon Platinum 8582C
+[RowAppendBenchmark](../../bolt/row/benchmark/RowAppendBenchmark.cpp) 在 Intel Xeon Platinum 8582C
 上使用 Spark Release、静态链接、LLVM JIT，单线程绑定 CPU 12。每种输入在独立 Segment
 上先预热一个批次，再计时多次 append。计时包含解码、块分配、写入和元数据维护，
 不含输入生成、首次编译、读回和析构。每个进程交替顺序测量 A、B 各 11 次取中位数，
@@ -612,9 +611,9 @@ A 在定长宽表上有稳定优势，但首次编译成本需要足够多的行
 
 ```bash
 make benchmarks-build-spark BOLT_CONAN_CONFIGURE_ONLY=1 CONAN_PERF_OPTIONS= CONAN_OVERRIDE=--no-remote BOLT_TEST_LINKAGE=static
-cmake --build --preset conan-release --target bolt_tuple_append_benchmark --parallel 24
+cmake --build --preset conan-release --target bolt_row_append_benchmark --parallel 24
 for i in {1..7}; do
-  taskset -c 12 _build/Release/bolt/tuple/bolt_tuple_append_benchmark > "/tmp/tuple-ab-$i.csv"
+  taskset -c 12 _build/Release/bolt/row/benchmark/bolt_row_append_benchmark > "/tmp/row-ab-$i.csv"
 done
 ```
 
@@ -666,20 +665,20 @@ Partial Agg 输出 cursor 记录消费进度。读者持有 pin 期间不得复�
 
 | 层次 | 语义 |
 |---|---|
-| `TupleLayout` | layout descriptor |
-| `TupleMetadata` | types/aggregate/ layout |
-| `TupleSegment` | 管理 row blocks / heap blocks的生命周期 |
-| `TupleChunk` | 逻辑扫描批次，类似arrow batch概念，一个bolt::RowVector对应一个TupleChunk |
-| `TupleChunkPart` | 同一个 row block 的连续行，以及至多一个 heap block 的连续切片 |
+| `RowLayout` | layout descriptor |
+| `RowMetadata` | types/aggregate/ layout |
+| `RowSegment` | 管理 row blocks / heap blocks的生命周期 |
+| `RowChunk` | 逻辑扫描批次，类似arrow batch概念，一个bolt::RowVector对应一个RowChunk |
+| `RowChunkPart` | 同一个 row block 的连续行，以及至多一个 heap block 的连续切片 |
 
-在 keys 和 payload 分开的场景， keys row 和 payload row 用不同 TupleSegment来管理即可。
+在 keys 和 payload 分开的场景， keys row 和 payload row 用不同 RowSegment 来管理即可。
 
-`TupleSegment` 保存逻辑 BlockHandle。写入和读取期间通过 BufferHandle 持有 pin，
+`RowSegment` 保存逻辑 BlockHandle。写入和读取期间通过 BufferHandle 持有 pin，
 最后一个 pin 释放后，BufferManager 可以回收驻留内存，后续仍可通过 BlockHandle 重新 pin。
 
 
 ```c++
-class TupleLayout {
+class RowLayout {
   std::vector<uint32_t> keyOffs;
   std::vector<uint32_t> keyNullsOffs;
   std::vector<uint32_t> payloadOffs;
@@ -692,16 +691,16 @@ class TupleLayout {
   uint32_t nextOff;
 };
 
-class TupleMetadata {
+class RowMetadata {
   // Shuffle 时 需要序列化
-  TupleLayout layout;
+  RowLayout layout;
 
   std::vector<TypePtr> types;
   size_t alignment;
 };
 
 // 每个 part 覆盖 count 个完整行。切片偏移均相对于各自的块首。
-struct TupleChunkPart {
+struct RowChunkPart {
   uint32_t rowBlockIdx;
   uint32_t rowBlockOffset;
   uint32_t count;
@@ -712,22 +711,22 @@ struct TupleChunkPart {
   uintptr_t baseHeapPtr{0}; // 行内指针引用的块基址，仅运行时使用。
 };
 
-class TupleChunk {
+class RowChunk {
   struct IdxRange {
     uint32_t begin;
     uint32_t end;
   };
 
-  IdxRange  tuplePartIds;
+  IdxRange  rowPartIds;
   IdxRange  rowBlockIds;
   IdxRange  heapBlockIds;
 };
 
-class TupleSegment {
+class RowSegment {
   std::shared_ptr<memory::bm::BufferManager> manager_;
-  std::shared_ptr<const TupleMetadata> meta_;
-  std::vector<TupleChunk> chunks_;
-  std::vector<TupleChunkPart> chunkParts_;
+  std::shared_ptr<const RowMetadata> meta_;
+  std::vector<RowChunk> chunks_;
+  std::vector<RowChunkPart> chunkParts_;
   std::vector<std::shared_ptr<memory::bm::BlockHandle>> rowBlocks_;
   std::vector<std::shared_ptr<memory::bm::BlockHandle>> heapBlocks_;
 };
@@ -743,11 +742,11 @@ class TupleSegment {
 所有 schema 使用同一种文件格式。footer 以 8 B 的版本标识 `0x1812251605080001` 开头，紧跟 1 B 的 `complexFormat`，
 纯标量文件也保留该字段。ARRAY 和 MAP 节点分别使用 4 B 和 8 B 的头部。
 
-[TuplesFile](../../bolt/tuple/TuplesFile.cpp) 递归写入类型，ROW 保存字段数和字段名，ARRAY 和 MAP 的子类型数量由类型决定。
+[RowsFile](../../bolt/row/RowsFile.cpp) 递归写入类型，ROW 保存字段数和字段名，ARRAY 和 MAP 的子类型数量由类型决定。
 原生类型用 1 B 的 TypeKind 标识。逻辑类型用 `0xff` 加类型名标识，DECIMAL 再写入各占 1 B 的 precision 和 scale。
 DATE 和两种 INTERVAL 按名称恢复。TIMESTAMP WITH TIME ZONE 等无参数自定义类型要求读写两端均已注册。
 这些逻辑类型的行内槽位沿用对应物理类型的布局。
-读端恢复 schema 后重新计算 TupleLayout 并校验 rowStride，拒绝未知版本和编码。
+读端恢复 schema 后重新计算 RowLayout 并校验 rowStride，拒绝未知版本和编码。
 
 内联 ROW 按有效路径处理字符串。HeapRef 写出时将块内 offset 减去源 part.heapBlockOffset，
 读入时加上目标 part.heapBlockOffset，size 保持不变。集合内部的相对偏移表原样传输。
@@ -755,7 +754,7 @@ DATE 和两种 INTERVAL 按名称恢复。TIMESTAMP WITH TIME ZONE 等无参数�
 运行时 ref.offset 为 0x238。读者先校验行切片边界、引用范围、位图和表长、区段偏移单调性、
 首末项及子节点范围，再发布视图。落在同一 part 的其他行内的引用也必须拒绝。
 
-下面是可寻址 TuplesFile 的逻辑元数据，数组与布局按字段编码。
+下面是可寻址 RowsFile 的逻辑元数据，数组与布局按字段编码。
 
 ```cpp
 struct FilePart {
@@ -767,43 +766,43 @@ struct FilePart {
   uint64_t heapSize;
 };
 
-struct TuplesFileFooter {
+struct RowsFileFooter {
   std::vector<uint64_t> rowBlockOffsets;
   std::vector<uint64_t> heapBlockOffsets;
-  TupleLayout layout;
-  std::vector<TupleChunk> chunks;
+  RowLayout layout;
+  std::vector<RowChunk> chunks;
   std::vector<FilePart> parts;
 };
 
-struct TuplesFile  {
+struct RowsFile  {
   std::string filePath;
   std::vector<char*> buffers;
-  TuplesFileFooter footer;
+  RowsFileFooter footer;
 };
 ```
 
 Shuffle Writer写入时：
-- 先写入block，TuplesFileFooter里记录block id和文件offset
+- 先写入block，RowsFileFooter里记录block id和文件offset
 - block上全部写入之后，写入footer
 - 文件最后面8个字节写入footerOffset
 
 Shuffle Reader读出时：
 - 先读从文件最后读出 footerOffset，
-- 然后构建 TuplesFileFooter
+- 然后构建 RowsFileFooter
 - 在依次读出 blocks
 
 ### HashFunctionEvaluator 支持
 
 shuffle partition的时候，需要计算hash。
-struct HashFunctionEvaluator 支持 Tuple的数据结构
+struct HashFunctionEvaluator 支持 Row 的数据结构
 
 
 ## 实现步骤
 
-- [x] 1. 第一步先实现 Tuple 相关的核心类
-  - [TupleMetadata / TupleLayout](../../bolt/tuple/TupleLayout.h)
-  - [TupleSegment / TupleChunk / TupleChunkPart](../../bolt/tuple/TupleSegment.h)
-  - [TuplesFileFooter / TuplesFile](../../bolt/tuple/TuplesFile.h)
+- [x] 1. 第一步先实现 Row 相关的核心类
+  - [RowMetadata / RowLayout](../../bolt/row/RowLayout.h)
+  - [RowSegment / RowChunk / RowChunkPart](../../bolt/row/RowSegment.h)
+  - [RowsFileFooter / RowsFile](../../bolt/row/RowsFile.h)
   - 先不改算子。
 
 第一步支持普通标量列（含 VARCHAR 和 VARBINARY），预留定长 accumulator 槽位。
@@ -812,7 +811,12 @@ struct HashFunctionEvaluator 支持 Tuple的数据结构
 Bolt 标量 ABI。`append` 每次生成一个 chunk，`pinPart` 返回的行和字符串地址仅在持有
 pin 时有效，`readChunk` 返回拥有独立数据的 RowVector。
 
-验收测试见 [TupleTest.cpp](../../bolt/tuple/tests/TupleTest.cpp)，构建目标为 `bolt_tuple_test`。
+验收测试见 [RowTest.cpp](../../bolt/row/tests/RowTest.cpp)，单独使用 `bolt_new_row_test` 目标。以下命令构建并运行 Debug 单测。
+
+```bash
+cmake --build --preset conan-debug --target bolt_new_row_test --parallel 12
+_build/Debug/bolt/row/tests/bolt_new_row_test
+```
 
 ### 复杂类型扩展的验收用例
 
@@ -831,9 +835,9 @@ pin 时有效，`readChunk` 返回拥有独立数据的 RowVector。
 - 分别触发 row block 和 heap block 换块，覆盖多个 part 共用一个块且切片偏移非零的情况。
 - 仅迁移一个 heap block，检查相应 part 的指针和基址，其他 part 保持不变。
 - 再次淘汰、重新 pin 并校验全部内容，覆盖 dirty 写回及基址未变化的路径。
-- 将多个 RowVector 批次（4 个 BIGINT、4 个 VARCHAR、4 个 DOUBLE），转为 TupleSegment，写到 TuplesFile。销毁原始输入和 Segment 后独立读回，逐列比对。
+- 将多个 RowVector 批次（4 个 BIGINT、4 个 VARCHAR、4 个 DOUBLE），转为 RowSegment，写到 RowsFile。销毁原始输入和 Segment 后独立读回，逐列比对。
 - `allTypesRoundTrip` 在上面的订单样例中补齐除 UNKNOWN、FUNCTION、OPAQUE、VARIANT、INVALID 外的所有 TypeKind。
   日期时间覆盖 DATE、纳秒精度的 TIMESTAMP、两种 INTERVAL，启用 Presto 函数时还覆盖 TIMESTAMP WITH TIME ZONE。
   分别用 DECIMAL(18, 2) 和 DECIMAL(38, 9) 验证短、长小数。
-  将 RowVector 写入 TupleSegment，unpin 后迁移 heap，重新 pin 并校验收货地址指针。
-  写入 TuplesFile 并销毁原 Segment，读回 TupleSegment 后调用 `toVector`，校验完整 schema 和每列的值。
+  将 RowVector 写入 RowSegment，unpin 后迁移 heap，重新 pin 并校验收货地址指针。
+  写入 RowsFile 并销毁原 Segment，读回 RowSegment 后调用 `toVector`，校验完整 schema 和每列的值。

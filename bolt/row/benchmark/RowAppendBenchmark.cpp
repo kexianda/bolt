@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "bolt/tuple/TupleSegment.h"
+#include "bolt/row/RowSegment.h"
 
 #include "bolt/common/memory/Memory.h"
 #include "bolt/common/memory/bm/file/tests/FileSegmentAllocatorTestUtil.h"
@@ -27,7 +27,7 @@
 #include <chrono>
 #include <cstdio>
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 namespace {
 using Clock = std::chrono::steady_clock;
 
@@ -47,7 +47,7 @@ class AppendBenchmark : public test::VectorTestBase {
   void run() {
     exec::test::TempDirectoryPath dir;
     auto root = memory::memoryManager()->addRootPool(
-        "tuple-benchmark", 256 << 20, memory::MemoryReclaimer::create());
+        "row-benchmark", 256 << 20, memory::MemoryReclaimer::create());
     memory::bm::BufferManagerConfig config;
     config.poolName = root->name();
     config.spillStoreConfig.fileAllocatorConfig =
@@ -71,9 +71,9 @@ class AppendBenchmark : public test::VectorTestBase {
         inputs.push_back(makeInput(w, i));
       }
       const auto& input = inputs.front();
-      auto meta = std::make_shared<TupleMetadata>(asRowType(input->type()));
-      auto measure = [&](TupleWriteMode mode, bool first, bool rotate = false) {
-        TupleSegment segment(manager, meta, {}, mode);
+      auto meta = std::make_shared<RowMetadata>(asRowType(input->type()));
+      auto measure = [&](RowWriteMode mode, bool first, bool rotate = false) {
+        RowSegment segment(manager, meta, {}, mode);
         if (!first) {
           segment.append(*input);
         }
@@ -92,14 +92,14 @@ class AppendBenchmark : public test::VectorTestBase {
         BOLT_CHECK_EQ(segment.chunks().size(), batches + 1);
         return elapsed / (batches * w.rows);
       };
-      const auto firstA = measure(TupleWriteMode::kRow, true);
-      const auto firstB = measure(TupleWriteMode::kColumn, true);
+      const auto firstA = measure(RowWriteMode::kRow, true);
+      const auto firstB = measure(RowWriteMode::kColumn, true);
       for (bool rotate : {false, true}) {
         std::array<double, 11> a, b;
         for (size_t i = 0; i < a.size(); ++i) {
           for (bool row : {bool(i % 2), !bool(i % 2)}) {
             (row ? a : b)[i] = measure(
-                row ? TupleWriteMode::kRow : TupleWriteMode::kColumn,
+                row ? RowWriteMode::kRow : RowWriteMode::kColumn,
                 false,
                 rotate);
           }
@@ -150,10 +150,10 @@ class AppendBenchmark : public test::VectorTestBase {
   }
 };
 } // namespace
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row
 
 int main(int argc, char** argv) {
   folly::Init init(&argc, &argv);
   bytedance::bolt::memory::MemoryManager::initialize({});
-  bytedance::bolt::tuple::AppendBenchmark().run();
+  bytedance::bolt::row::AppendBenchmark().run();
 }

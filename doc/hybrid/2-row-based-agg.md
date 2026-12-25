@@ -14,36 +14,36 @@ Sort/ Agg / Join 等算子逻辑上，是按行计算的，按行计算更加cac
 目标：
 Partial Agg -> Project(Partitioning) -> Shuffle -> Final Agg 这条Pipeline上
     - 按行计算，final agg直接按行读，按行update agg function state
-    - Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入共享同一种只读 Tuple 中间结果布局，避免行列转换或行行转换，避免序列化，直接Shuffle
+    - Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入共享同一种只读 Row 中间结果布局，避免行列转换或行行转换，避免序列化，直接Shuffle
     - 降低内存，agg算子getOutput的时候，及时释放内存。
     - Spill时，不做行列转换，直接按行Spill，按行进行merge
 
 
 ## 目标与数据流
 
-Partial Agg 继续读列。**Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入共享同一种只读 Tuple 中间结果布局**。
-Final Agg 从已 pin 的 Tuple 直接读取字段，按分组键找到目标 accumulator 并合并。最终 SQL 结果仍按下游要求输出。
+Partial Agg 继续读列。**Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入共享同一种只读 Row 中间结果布局**。
+Final Agg 从已 pin 的 Row 直接读取字段，按分组键找到目标 accumulator 并合并。最终 SQL 结果仍按下游要求输出。
 
 ```text
 RowVector → Partial Agg.addRawInput → 可变分组状态
                                          │ 导出 intermediate values
                                          ▼
-                         TupleChunk（keys + intermediate values）
+                         RowChunk（keys + intermediate values）
                                          │ 分区 / Shuffle / 读回
                                          ▼
-                           Final Agg.addIntermediateResultsTuple
+                           Final Agg.addIntermediateResultsRow
                                          │
                                          ▼
                                   可变分组状态 → 最终结果
 
-Partial / Final 的可变分组状态 → 排序、导出 Tuple → Spill run
+Partial / Final 的可变分组状态 → 排序、导出 Row → Spill run
                                                    │ 读回归并
-                                                   └→ 同一套 Tuple merge
+                                                   └→ 同一套 Row merge
 ```
 
 当前 Partial 输出到 Project / ShuffleWriter 时，RowContainer 和 Vector 可能同时持有分组键和变长数据。
 Shuffle Reader 和 Spill merge 又要把行还原成列，再按聚合函数多次访问分散的目标组。
-本设计让分区表达式直接读 Tuple，按批移交输出，减少重复持有、行列转换和按列反复访问目标组的成本。
+本设计让分区表达式直接读 Row，按批移交输出，减少重复持有、行列转换和按列反复访问目标组的成本。
 哈希查找仍可能随机访问目标组，收益需要实测。
 
 ## agg function state 梳理
@@ -111,11 +111,11 @@ Shuffle Reader 和 Spill merge 又要把行还原成列，再按聚合函数多�
 反过来，共享二参数 `min_by/max_by` 总是返回 false，但 V、C 都走内联特化时没有额外 payload。
 `accumulatorUsesExternalMemory()` 则描述是否使用 Bolt 管理之外的内存，与是否存在行外内存是两个维度，见 [Aggregate 契约](../../bolt/exec/Aggregate.h#L80)。
 
-因此 Tuple 导出要按实际重载确定布局：单值状态导出获选值；list、set、map 导出逻辑元素；sketch 使用对应的导出与 merge 契约。
+因此 Row 导出要按实际重载确定布局：单值状态导出获选值；list、set、map 导出逻辑元素；sketch 使用对应的导出与 merge 契约。
 C++ 容器本体、allocator 和指针不能直接作为跨进程中间结果。固定大小的状态也只有在布局和生命周期兼容时才能复用。
 
 当前未 spill 的普通分组输出在 [GroupingSet::getOutput](../../bolt/exec/GroupingSet.cpp#L785) 中按批 `listRows`、提取结果，未逐批删除已输出行；直到下一次取数发现没有 group，才 `table_->clear()`。
-新路径要在一批 Tuple 已拥有所需数据、下游不再依赖原 accumulator 后销毁对应状态；单纯前移 cursor 不会释放 `ValueList`、哈希表或外部 Vector。
+新路径要在一批 Row 已拥有所需数据、下游不再依赖原 accumulator 后销毁对应状态；单纯前移 cursor 不会释放 `ValueList`、哈希表或外部 Vector。
 还需区分释放变长状态、复用固定行槽和归还整块内存：[RowContainer::eraseRows](../../bolt/exec/RowContainer.cpp#L629) 释放变长字段和聚合状态，将固定行槽加入 free list；[clear](../../bolt/exec/RowContainer.cpp#L1618) 才清理整个行存储。
 按批销毁是降低输出期内存的必要步骤，但共享 allocator、块内其他活跃行和下游引用都会影响实际可归还的字节数。
 
@@ -126,12 +126,12 @@ C++ 容器本体、allocator 和指针不能直接作为跨进程中间结果。
 
 ### 启用条件
 
-保留 enableTupleAgg、JIT 已开启、无 sortingKeys、mayPushdown 为 false 的约束。
+保留 enableRowAgg、JIT 已开启、无 sortingKeys、mayPushdown 为 false 的约束。
 计划生成时检查所有 key、分区表达式、聚合重载和上下游是否支持选定布局及导出、合并路径。
 首期排除 DISTINCT。任一条件不满足时，在执行前为该路径选择原有 Vector 实现。
 
 [Aggregate::supportAccumulatorSerde()](../../bolt/exec/Aggregate.h#L269) 默认返回 false，描述可变 accumulator 的序列化与恢复。
-直接导出 intermediate value 并合并的路径检查对应 Tuple 能力。需要保存和恢复可变 accumulator 的路径仍要求 supportAccumulatorSerde()。
+直接导出 intermediate value 并合并的路径检查对应 Row 能力。需要保存和恢复可变 accumulator 的路径仍要求 supportAccumulatorSerde()。
 不能只凭 isFixedSize() 判断能否直接复制。
 
 ### addInput
@@ -140,25 +140,25 @@ Partial 使用现有 addRawInput / addSingleGroupRawInput。Final 和 Spill merg
 查找或创建目标组，再按行执行该组的聚合更新。全局聚合复用单组入口。拟在 [Aggregate](../../bolt/exec/Aggregate.h) 增加以下接口，示意签名如下。
 
 ```cpp
-virtual bool supportTupleBasedComputing() const { return false; }
+virtual bool supportRowBasedComputing() const { return false; }
 
-virtual void addIntermediateResultsTuple(
+virtual void addIntermediateResultsRow(
     char** groups,
-    const TupleBatchView& input,
-    const TupleField& field);
+    const RowBatchView& input,
+    const RowField& field);
 
-virtual void addSingleGroupIntermediateResultsTuple(
+virtual void addSingleGroupIntermediateResultsRow(
     char* group,
-    const TupleBatchView& input,
-    const TupleField& field);
+    const RowBatchView& input,
+    const RowField& field);
 ```
 
-默认合并方法报未实现错误，仅具体支持的重载开启能力。Tuple raw input 留待后续扩展 addRawInputTuple 和 addSingleGroupRawInputTuple。
+默认合并方法报未实现错误，仅具体支持的重载开启能力。Row raw input 留待后续扩展 addRawInputRow 和 addSingleGroupRawInputRow。
 批接口负责绑定输入和目标组，JIT 将各函数的单行 merge 内联到同一行循环，避免逐字段虚调用。
 
-TupleBatchView 由读批次持有的 pin 保护，提供按 part 解析的行地址及 heap base。
-TupleRowView / TupleStructView 提供 isNullAt、valueAt、structAt、arrayAt、mapAt。
-TupleArrayView 提供 size、isNullAt 和按下标读取，TupleMapView 提供 keys 和 values 两个等长视图。
+RowBatchView 由读批次持有的 pin 保护，提供按 part 解析的行地址及 heap base。
+RowView / RowStructView 提供 isNullAt、valueAt、structAt、arrayAt、mapAt。
+RowArrayView 提供 size、isNullAt 和按下标读取，RowMapView 提供 keys 和 values 两个等长视图。
 这些只读视图不构造 BaseVector，也不拥有数据。以下示意已绑定字段的 avg 合并。
 
 ```cpp
@@ -175,11 +175,11 @@ if (!row.isNullAt(avgField)) {
 
 ### getOutput、Shuffle 与 Spill
 
-1. **封存**。按批将聚合状态导出为 intermediate 字段。固定状态可在布局兼容时复用。若复用不可变 key 块，变长 payload 放入独立 TupleSegment，两个 Segment 按逻辑行号对应，part 边界可不同。若共用 Segment，则将 key 与状态按整行重排。禁止给相同行范围追加第二个 part 引用另一块 heap。
+1. **封存**。按批将聚合状态导出为 intermediate 字段。固定状态可在布局兼容时复用。若复用不可变 key 块，变长 payload 放入独立 RowSegment，两个 Segment 按逻辑行号对应，part 边界可不同。若共用 Segment，则将 key 与状态按整行重排。禁止给相同行范围追加第二个 part 引用另一块 heap。
 2. **分区**。分区表达式直接读取 key。按分区重排行时同步移动 key 和 payload，重写顶层引用。连续切片满足输出布局时可直接移交。分区复制、导出变长状态和地址转换仍有成本。
-3. **传输**。统一使用 [TuplesFile](../../bolt/tuple/TuplesFile.cpp) 的当前格式，在 footer 中记录递归类型、可空性、布局选项、各 Segment 的块与 part 映射。读取时重建并验证布局和逻辑行数。进程地址不写入文件。
+3. **传输**。统一使用 [RowsFile](../../bolt/row/RowsFile.cpp) 的当前格式，在 footer 中记录递归类型、可空性、布局选项、各 Segment 的块与 part 映射。读取时重建并验证布局和逻辑行数。进程地址不写入文件。
 4. **读回**。发布 View 前检查 part 范围、rowHeapSize、引用是否落在本行切片内、集合长度、子区段边界及偏移单调性。所有长度运算检查溢出。格式不合法时拒绝读入。
-5. **Spill**。按 key 排序，分批生成有序 Tuple run。跨 run 的相同 key 用同一套 intermediate merge 合并。仅由本地 BufferManager 驱逐并重新 pin 的块沿用本地地址修复流程。
+5. **Spill**。按 key 排序，分批生成有序 Row run。跨 run 的相同 key 用同一套 intermediate merge 合并。仅由本地 BufferManager 驱逐并重新 pin 的块沿用本地地址修复流程。
 6. **内存仲裁**。输出 cursor 记录已消费的逻辑行。写入完成且读者释放 View 后解除对应 pin。只有 writer、下游及后续 part 均不再引用时才能释放逻辑块。仲裁时优先释放已消费块，再按批 spill，保留当前批所需的 pin 和写出空间。
 
 ## 实现顺序与验收
@@ -194,4 +194,4 @@ if (!row.isNullAt(avgField)) {
 每阶段覆盖 Spark 和 Presto 的实际重载、Partial → Shuffle → Final、Spill 多路归并及内存仲裁。
 对照同一输入的 Vector 基线，浮点结果采用原聚合测试的误差规则。
 性能测试分别记录导出、传输、读回、merge 耗时、传输字节数和峰值内存。
-对比 Tuple、块压缩 Tuple 和 DenseRow 路径，区分解码与计算成本，覆盖小整数、高 NULL 比例、宽 ROW、长数组和分组倾斜。
+对比 Row、块压缩 Row 和 DenseRow 路径，区分解码与计算成本，覆盖小整数、高 NULL 比例、宽 ROW、长数组和分组倾斜。

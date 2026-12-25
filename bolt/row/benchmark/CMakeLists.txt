@@ -31,3 +31,8 @@ target_link_libraries(
   ${FOLLY_BENCHMARK}
   GTest::gtest
 )
+
+if(NOT BOLT_BUILD_MINIMAL AND ENABLE_BOLT_JIT)
+  add_executable(bolt_row_append_benchmark RowAppendBenchmark.cpp)
+  target_link_libraries(bolt_row_append_benchmark PRIVATE bolt_testutils)
+endif()

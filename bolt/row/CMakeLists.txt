@@ -38,6 +38,17 @@ bolt_add_library(
 
 target_link_libraries(bolt_row_fast PUBLIC bolt_vector)
 
+if(NOT BOLT_BUILD_MINIMAL)
+  bolt_add_library(bolt_row RowComplex.cpp RowLayout.cpp RowSegment.cpp RowWriter.cpp RowsFile.cpp)
+  target_link_libraries(
+    bolt_row
+    PUBLIC
+      bolt_vector
+      bolt_memory_bm
+      $<TARGET_NAME_IF_EXISTS:bolt_thrustjit>
+  )
+endif()
+
 if(${BOLT_BUILD_TESTING})
   add_subdirectory(tests)
 endif()

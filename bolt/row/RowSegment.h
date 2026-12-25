@@ -17,15 +17,15 @@
 #pragma once
 
 #include "bolt/common/memory/bm/BufferManager.h"
-#include "bolt/tuple/TupleLayout.h"
+#include "bolt/row/RowLayout.h"
 #include "bolt/vector/ComplexVector.h"
 #include "bolt/vector/DecodedVector.h"
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 
 inline constexpr uint32_t kNoBlock = UINT32_MAX;
 
-struct TupleChunkPart {
+struct RowChunkPart {
   uint32_t rowBlockIdx;
   uint32_t rowBlockOffset;
   uint32_t count;
@@ -36,27 +36,27 @@ struct TupleChunkPart {
   uintptr_t baseHeapPtr{0};
 };
 
-struct TupleChunk {
+struct RowChunk {
   uint32_t firstPart;
   uint32_t numParts;
   vector_size_t numRows;
 };
 
 // Row-wise staging (A) or column-wise scatter with a heap size pass (B).
-enum class TupleWriteMode { kRow, kColumn };
+enum class RowWriteMode { kRow, kColumn };
 
-class TupleRowWriter;
+class RowWriter;
 
-struct TupleBlockSizes {
+struct RowBlockSizes {
   uint32_t row{256 << 10};
   uint32_t heap{256 << 10};
 };
 
 // Borrowed Normal-format column within a collection. Keep the pin alive.
 // ARRAY has column 0, MAP has keys (0) and values (1).
-class TupleColumnView {
+class RowColumnView {
  public:
-  static TupleColumnView fromCollection(
+  static RowColumnView fromCollection(
       const Type& type,
       std::string_view payload,
       uint32_t column = 0);
@@ -76,17 +76,17 @@ class TupleColumnView {
   VectorPtr toVector(memory::MemoryPool* pool) const;
 
   // Project an inline child column from ARRAY(ROW(...)) or a MAP column.
-  TupleColumnView childAt(uint32_t column) const;
+  RowColumnView childAt(uint32_t column) const;
 
   // For nested ARRAY or MAP elements, after checking isNullAt().
-  TupleColumnView collectionAt(uint32_t index, uint32_t column = 0) const;
+  RowColumnView collectionAt(uint32_t index, uint32_t column = 0) const;
 
   // Returns the packed fixed-width value or the string/binary bytes.
   // Check isNullAt() first. Fixed values may be unaligned.
   std::string_view bytesAt(uint32_t index) const;
 
  private:
-  TupleColumnView(
+  RowColumnView(
       const TypePtr& type,
       std::string_view bytes,
       uint32_t size,
@@ -102,7 +102,7 @@ class TupleColumnView {
 };
 
 // Row and string pointers are valid only while this object is alive.
-class PinnedTuplePart {
+class PinnedRowPart {
  public:
   const char* rows() const {
     return rows_.Ptr() + part_.rowBlockOffset;
@@ -113,7 +113,7 @@ class PinnedTuplePart {
     return heap_.valid() ? heap_.Ptr() : nullptr;
   }
 
-  TupleColumnView
+  RowColumnView
   collectionColumn(const Type& type, HeapRef ref, uint32_t column = 0) const;
 
   const char* heap() const {
@@ -121,36 +121,36 @@ class PinnedTuplePart {
   }
 
  private:
-  friend class TupleSegment;
-  PinnedTuplePart(
+  friend class RowSegment;
+  PinnedRowPart(
       std::shared_ptr<memory::bm::BufferManager> manager,
-      TupleChunkPart part,
+      RowChunkPart part,
       memory::bm::BufferHandle rows,
       memory::bm::BufferHandle heap);
 
   // Destroy pins before releasing the last reference to the manager.
   const std::shared_ptr<memory::bm::BufferManager> manager_;
-  TupleChunkPart part_;
+  RowChunkPart part_;
   memory::bm::BufferHandle rows_;
   memory::bm::BufferHandle heap_;
 };
 
 // Single-owner, like BufferManager. Serialize append, pin and file access
 // with other operations on the same manager, including reclamation.
-class TupleSegment {
+class RowSegment {
  public:
-  TupleSegment(
+  RowSegment(
       std::shared_ptr<memory::bm::BufferManager> manager,
-      std::shared_ptr<const TupleMetadata> metadata,
-      TupleBlockSizes sizes = {},
-      TupleWriteMode mode = TupleWriteMode::kColumn);
+      std::shared_ptr<const RowMetadata> metadata,
+      RowBlockSizes sizes = {},
+      RowWriteMode mode = RowWriteMode::kColumn);
 
-  TupleSegment(const TupleSegment&) = delete;
-  TupleSegment& operator=(const TupleSegment&) = delete;
+  RowSegment(const RowSegment&) = delete;
+  RowSegment& operator=(const RowSegment&) = delete;
 
   void append(const RowVector& input);
   void append(const RowVector& input, const SelectivityVector& rows);
-  PinnedTuplePart pinPart(uint32_t index);
+  PinnedRowPart pinPart(uint32_t index);
 
   // Convert a chunk to an owning RowVector. Selection indices are relative
   // to the whole chunk. Rows are compacted in input order. An empty column
@@ -163,15 +163,15 @@ class TupleSegment {
 
   RowVectorPtr readChunk(uint32_t index, memory::MemoryPool* pool);
 
-  const TupleMetadata& metadata() const {
+  const RowMetadata& metadata() const {
     return *metadata_;
   }
 
-  const std::vector<TupleChunk>& chunks() const {
+  const std::vector<RowChunk>& chunks() const {
     return chunks_;
   }
 
-  const std::vector<TupleChunkPart>& parts() const {
+  const std::vector<RowChunkPart>& parts() const {
     return parts_;
   }
 
@@ -195,8 +195,8 @@ class TupleSegment {
       const std::vector<DecodedVector>& decoded,
       std::span<const vector_size_t> indices);
 
-  friend class TuplesFile;
-  friend class TupleTest;
+  friend class RowsFile;
+  friend class RowTest;
   struct Block {
     std::shared_ptr<memory::bm::BlockHandle> handle;
     uint32_t used{0};
@@ -212,14 +212,14 @@ class TupleSegment {
       uint32_t defaultSize);
 
   std::shared_ptr<memory::bm::BufferManager> manager_;
-  std::shared_ptr<const TupleMetadata> metadata_;
-  TupleBlockSizes sizes_;
-  TupleWriteMode mode_;
-  std::shared_ptr<TupleRowWriter> rowWriter_;
-  std::vector<TupleChunk> chunks_;
-  std::vector<TupleChunkPart> parts_;
+  std::shared_ptr<const RowMetadata> metadata_;
+  RowBlockSizes sizes_;
+  RowWriteMode mode_;
+  std::shared_ptr<RowWriter> rowWriter_;
+  std::vector<RowChunk> chunks_;
+  std::vector<RowChunkPart> parts_;
   std::vector<Block> rowBlocks_;
   std::vector<Block> heapBlocks_;
 };
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

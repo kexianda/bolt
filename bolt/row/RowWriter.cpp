@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#include "bolt/tuple/TupleComplex.h"
-#include "bolt/tuple/TupleSegment.h"
+#include "bolt/row/RowComplex.h"
+#include "bolt/row/RowSegment.h"
 
 #ifdef ENABLE_BOLT_JIT
 #include <llvm/IR/IRBuilder.h>
@@ -23,12 +23,12 @@
 #include "bolt/jit/ThrustJITv2.h"
 #endif
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 
 // One writer per segment. The scratch allocation survives append boundaries.
-class TupleRowWriter {
+class RowWriter {
  public:
-  TupleRowWriter(const TupleMetadata& metadata, memory::MemoryPool* pool)
+  RowWriter(const RowMetadata& metadata, memory::MemoryPool* pool)
       : layout_(metadata.layout), type_(*metadata.type), pool_(pool) {
 #ifdef ENABLE_BOLT_JIT
     flat_.resize(layout_.columns.size());
@@ -43,10 +43,10 @@ class TupleRowWriter {
 #endif
   }
 
-  TupleRowWriter(const TupleRowWriter&) = delete;
-  TupleRowWriter& operator=(const TupleRowWriter&) = delete;
+  RowWriter(const RowWriter&) = delete;
+  RowWriter& operator=(const RowWriter&) = delete;
 
-  ~TupleRowWriter() {
+  ~RowWriter() {
     if (buffer_) {
       pool_->free(buffer_, capacity_);
     }
@@ -108,7 +108,7 @@ class TupleRowWriter {
 
  private:
   static void encodeComplex(
-      TupleRowWriter* writer,
+      RowWriter* writer,
       const DecodedVector* columns,
       vector_size_t index,
       char* row,
@@ -135,7 +135,7 @@ class TupleRowWriter {
 
   void ensureCapacity(uint64_t required) {
     if (required > capacity_) {
-      BOLT_USER_CHECK_LE(required, UINT32_MAX, "Tuple heap overflow");
+      BOLT_USER_CHECK_LE(required, UINT32_MAX, "Row heap overflow");
       uint64_t next = capacity_ ? capacity_ : 256 << 10;
       while (next < required) {
         next = std::min<uint64_t>(next * 2, UINT32_MAX);
@@ -157,7 +157,7 @@ class TupleRowWriter {
   }
 
   using Encoder = void (*)(
-      TupleRowWriter*,
+      RowWriter*,
       const DecodedVector*,
       vector_size_t,
       char*,
@@ -165,7 +165,7 @@ class TupleRowWriter {
 
   template <TypeKind Kind>
   static Encoder encoder() {
-    return [](TupleRowWriter* writer,
+    return [](RowWriter* writer,
               const DecodedVector* columns,
               vector_size_t index,
               char* row,
@@ -174,7 +174,7 @@ class TupleRowWriter {
       const auto& field = writer->layout_.columns[c];
       const auto& column = columns[c];
       if (column.isNullAt(index)) {
-        BOLT_USER_CHECK(field.null.mask, "Null in non-nullable tuple field");
+        BOLT_USER_CHECK(field.null.mask, "Null in non-nullable row field");
         field.null.set(row);
         return;
       }
@@ -195,10 +195,10 @@ class TupleRowWriter {
     return reinterpret_cast<uintptr_t>(encoder<Kind>());
   }
 
-  void compile(const TupleMetadata& metadata) {
+  void compile(const RowMetadata& metadata) {
     auto* jit = jit::ThrustJITv2::getInstance();
     BOLT_CHECK_NOT_NULL(jit);
-    std::string name = "bolt_tuple_write";
+    std::string name = "bolt_row_write";
     for (uint32_t c = 0; c < layout_.columns.size(); ++c) {
       name += fmt::format(
           "_{}_{}",
@@ -270,12 +270,12 @@ class TupleRowWriter {
           return llvm::verifyFunction(*fn, &llvm::errs());
         },
         name);
-    BOLT_CHECK_NOT_NULL(module_, "Failed to compile Tuple row writer");
+    BOLT_CHECK_NOT_NULL(module_, "Failed to compile row writer");
     function_ = reinterpret_cast<Function>(module_->getFuncPtr(name));
   }
 
   using Function = void (*)(
-      TupleRowWriter*,
+      RowWriter*,
       const DecodedVector*,
       vector_size_t,
       char*,
@@ -287,7 +287,7 @@ class TupleRowWriter {
   std::vector<Encoder> encoders_;
 #endif
 
-  const TupleLayout& layout_;
+  const RowLayout& layout_;
   const RowType& type_;
   std::vector<detail::NestedInput> nested_;
   memory::MemoryPool* pool_;
@@ -296,11 +296,11 @@ class TupleRowWriter {
   uint32_t used_{0};
 };
 
-void TupleSegment::appendRows(
+void RowSegment::appendRows(
     const std::vector<DecodedVector>& decoded,
     std::span<const vector_size_t> indices) {
   if (!rowWriter_) {
-    rowWriter_ = std::make_shared<TupleRowWriter>(
+    rowWriter_ = std::make_shared<RowWriter>(
         *metadata_, manager_->defaultAllocationPool().get());
   }
   rowWriter_->bind(decoded);
@@ -311,7 +311,7 @@ void TupleSegment::appendRows(
   uint32_t heapRemaining = 0;
   char* row = nullptr;
   char* heapBase = nullptr;
-  TupleChunkPart* part = nullptr;
+  RowChunkPart* part = nullptr;
   for (auto index : indices) {
     if (!rowsRemaining) {
       rows = {};
@@ -334,7 +334,7 @@ void TupleSegment::appendRows(
     if (!part) {
       BOLT_CHECK_LT(parts_.size(), UINT32_MAX);
       part = &parts_.emplace_back(
-          TupleChunkPart{uint32_t(rowBlocks_.size() - 1), block.used, 0});
+          RowChunkPart{uint32_t(rowBlocks_.size() - 1), block.used, 0});
     }
     if (size) {
       auto& tail = heapBlocks_.back();
@@ -355,4 +355,4 @@ void TupleSegment::appendRows(
   }
 }
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

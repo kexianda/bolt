@@ -1,6 +1,6 @@
 # Spark / Presto 聚合状态的每组内存
 
-基于 Bolt `61c79916`，用于 [Row-based Aggregation](2-row-based-agg.md) 的 Tuple 布局选型。核心问题是每组只预留 `accumulatorFixedWidthSize()` 字节，是否足以保存整个聚合状态。
+基于 Bolt `61c79916`，用于 [Row-based Aggregation](2-row-based-agg.md) 的 Row 布局选型。核心问题是每组只预留 `accumulatorFixedWidthSize()` 字节，是否足以保存整个聚合状态。
 
 | 注册入口 | 固定 | 取决于重载或类型 | 需要额外空间 | 合计 |
 | --- | ---: | ---: | ---: | ---: |
@@ -75,7 +75,7 @@
 
 可对照 [array_addition](../../bolt/functions/prestosql/aggregates/ArrayAdditionAggregate.cpp#L27)、[array_count](../../bolt/functions/prestosql/aggregates/ArrayCountAggregate.cpp)、[集合](../../bolt/functions/lib/aggregates/SetBaseAggregate.h#L53)、[reduce_agg](../../bolt/functions/prestosql/aggregates/ReduceAgg.cpp)、[HLL](../../bolt/functions/prestosql/aggregates/ApproxDistinctAggregate.cpp#L51)、[GKSummary](../../bolt/functions/sparksql/aggregates/PercentileApproxAggregate.h#L41) 和 [Bloom filter](../../bolt/functions/sparksql/aggregates/BloomFilterAggAggregate.cpp#L41)。
 
-## Tuple 接入时的判断
+## Row 接入时的判断
 
 [Aggregate 接口](../../bolt/exec/Aggregate.h#L72) 的三个信息需要分开看。
 
@@ -103,6 +103,6 @@
 
 [RowContainer](../../bolt/exec/RowContainer.cpp#L166) 分别处理可变宽度和 accumulator 序列化能力。[GroupingSet](../../bolt/exec/GroupingSet.cpp#L127) 还会检查外部内存标志。定长、可按字节搬迁、可序列化是三个独立判断。
 
-1. 首批 Tuple 路径可按具体重载放行数值 sum、avg、count 等，校验对齐、对象生命周期和分组键，排除 DISTINCT 和排序聚合。
-2. 对保存单值的状态，若改用 Tuple heap，需要让写入、更新和恢复均能定位这个值。现有 HashStringAllocator 的引用不能直接按 Tuple heap 偏移恢复。
+1. 首批 Row 路径可按具体重载放行数值 sum、avg、count 等，校验对齐、对象生命周期和分组键，排除 DISTINCT 和排序聚合。
+2. 对保存单值的状态，若改用 Row heap，需要让写入、更新和恢复均能定位这个值。现有 HashStringAllocator 的引用不能直接按 Row heap 偏移恢复。
 3. 对容器、sketch 和函数对象代管的向量，复制槽位会遗漏数据。应按实现验证序列化与恢复，或通过中间结果导出再合并，未验证的路径保留现有实现。

@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#include "bolt/tuple/TupleSegment.h"
-#include "bolt/tuple/TupleComplex.h"
+#include "bolt/row/RowSegment.h"
+#include "bolt/row/RowComplex.h"
 
 #include "bolt/vector/DecodedVector.h"
 #include "bolt/vector/FlatVector.h"
@@ -23,7 +23,7 @@
 #include <folly/ScopeGuard.h>
 #include <folly/lang/Bits.h>
 
-namespace bytedance::bolt::tuple {
+namespace bytedance::bolt::row {
 namespace {
 using namespace memory::bm;
 
@@ -31,7 +31,7 @@ template <TypeKind Kind>
 void scatter(
     const DecodedVector& input,
     std::span<const vector_size_t> indices,
-    const TupleField& field,
+    const RowField& field,
     char* row,
     uint32_t stride,
     std::vector<char*>& cursors) {
@@ -39,7 +39,7 @@ void scatter(
   for (size_t i = 0; i < indices.size(); ++i, row += stride) {
     const auto index = indices[i];
     if (input.isNullAt(index)) {
-      BOLT_USER_CHECK(field.null.mask, "Null in non-nullable tuple field");
+      BOLT_USER_CHECK(field.null.mask, "Null in non-nullable row field");
       field.null.set(row);
       continue;
     }
@@ -61,7 +61,7 @@ void gather(
     BaseVector& output,
     vector_size_t first,
     uint32_t count,
-    const TupleField& field,
+    const RowField& field,
     const RowAt& rowAt) {
   using T = typename TypeTraits<Kind>::NativeType;
   auto* flat = output.asFlatVector<T>();
@@ -86,9 +86,9 @@ struct Tail {
 
 } // namespace
 
-PinnedTuplePart::PinnedTuplePart(
+PinnedRowPart::PinnedRowPart(
     std::shared_ptr<BufferManager> manager,
-    TupleChunkPart part,
+    RowChunkPart part,
     BufferHandle rows,
     BufferHandle heap)
     : manager_(std::move(manager)),
@@ -96,11 +96,11 @@ PinnedTuplePart::PinnedTuplePart(
       rows_(std::move(rows)),
       heap_(std::move(heap)) {}
 
-TupleSegment::TupleSegment(
+RowSegment::RowSegment(
     std::shared_ptr<BufferManager> manager,
-    std::shared_ptr<const TupleMetadata> metadata,
-    TupleBlockSizes sizes,
-    TupleWriteMode mode)
+    std::shared_ptr<const RowMetadata> metadata,
+    RowBlockSizes sizes,
+    RowWriteMode mode)
     : manager_(std::move(manager)),
       metadata_(std::move(metadata)),
       sizes_(sizes),
@@ -109,8 +109,8 @@ TupleSegment::TupleSegment(
   BOLT_CHECK_NOT_NULL(metadata_);
   BOLT_USER_CHECK(
       !metadata_->layout.hasComplex ||
-          metadata_->layout.complexFormat == TupleComplexFormat::kNormal,
-      "DenseRow tuple encoding is not implemented");
+          metadata_->layout.complexFormat == RowComplexFormat::kNormal,
+      "DenseRow encoding is not implemented");
   BOLT_USER_CHECK_GT(sizes_.row, 0);
   BOLT_USER_CHECK_GT(sizes_.heap, 0);
   BOLT_USER_CHECK_LE(
@@ -118,7 +118,7 @@ TupleSegment::TupleSegment(
       manager_->defaultAllocationPool()->alignment());
 }
 
-BufferHandle TupleSegment::writableBlock(
+BufferHandle RowSegment::writableBlock(
     std::vector<Block>& blocks,
     uint32_t minimum,
     uint32_t defaultSize) {
@@ -134,27 +134,25 @@ BufferHandle TupleSegment::writableBlock(
   return pin;
 }
 
-void TupleSegment::append(const RowVector& input) {
+void RowSegment::append(const RowVector& input) {
   append(input, SelectivityVector(input.size()));
 }
 
-void TupleSegment::append(
-    const RowVector& input,
-    const SelectivityVector& rows) {
+void RowSegment::append(const RowVector& input, const SelectivityVector& rows) {
   BOLT_USER_CHECK(
-      metadata_->type->equivalent(*input.type()), "Tuple schema mismatch");
+      metadata_->type->equivalent(*input.type()), "Row schema mismatch");
   BOLT_USER_CHECK_LE(rows.end(), input.size());
   const auto& layout = metadata_->layout;
   std::vector<vector_size_t> indices;
   indices.reserve(rows.countSelected());
   rows.applyToSelected([&](vector_size_t i) {
-    BOLT_USER_CHECK(!input.isNullAt(i), "Null top-level tuple");
+    BOLT_USER_CHECK(!input.isNullAt(i), "Null top-level row");
     indices.push_back(i);
   });
 
   std::vector<DecodedVector> decoded(layout.columns.size());
   for (uint32_t c = 0; c < decoded.size(); ++c) {
-    BOLT_USER_CHECK_NOT_NULL(input.childAt(c), "Missing tuple column {}", c);
+    BOLT_USER_CHECK_NOT_NULL(input.childAt(c), "Missing row column {}", c);
     decoded[c].decode(*input.childAt(c), rows);
   }
   // An unpublished append may have written past the old tails. Only the
@@ -178,7 +176,7 @@ void TupleSegment::append(
   });
 
   if (!indices.empty()) {
-    if (mode_ == TupleWriteMode::kRow) {
+    if (mode_ == RowWriteMode::kRow) {
       appendRows(decoded, indices);
     } else {
       appendColumns(decoded, indices);
@@ -191,7 +189,7 @@ void TupleSegment::append(
   rollback.dismiss();
 }
 
-void TupleSegment::appendColumns(
+void RowSegment::appendColumns(
     const std::vector<DecodedVector>& decoded,
     std::span<const vector_size_t> indices) {
   const auto& layout = metadata_->layout;
@@ -226,7 +224,7 @@ void TupleSegment::appendColumns(
         const auto value = column.valueAt<StringView>(indices[i]);
         if (!value.isInline()) {
           BOLT_USER_CHECK_LE(
-              value.size(), UINT32_MAX - heapSizes[i], "Tuple heap overflow");
+              value.size(), UINT32_MAX - heapSizes[i], "Row heap overflow");
           heapSizes[i] += value.size();
         }
       }
@@ -240,7 +238,7 @@ void TupleSegment::appendColumns(
     auto& rowBlock = rowBlocks_.back();
     const auto limit =
         std::min<size_t>(indices.size() - first, rowBlock.available() / stride);
-    TupleChunkPart part{
+    RowChunkPart part{
         uint32_t(rowBlocks_.size() - 1),
         rowBlock.used,
         layout.rowHeapSizeOffset ? 0 : uint32_t(limit)};
@@ -341,7 +339,7 @@ void TupleSegment::appendColumns(
   }
 }
 
-PinnedTuplePart TupleSegment::pinPart(uint32_t index) {
+PinnedRowPart RowSegment::pinPart(uint32_t index) {
   auto& part = parts_.at(index);
   auto rows = manager_->Pin(rowBlock(part.rowBlockIdx));
   BufferHandle heap;
@@ -371,14 +369,14 @@ PinnedTuplePart TupleSegment::pinPart(uint32_t index) {
       part.baseHeapPtr = base;
     }
   }
-  return PinnedTuplePart(manager_, part, std::move(rows), std::move(heap));
+  return PinnedRowPart(manager_, part, std::move(rows), std::move(heap));
 }
 
-RowVectorPtr TupleSegment::readChunk(uint32_t index, memory::MemoryPool* pool) {
+RowVectorPtr RowSegment::readChunk(uint32_t index, memory::MemoryPool* pool) {
   return toVector(index, pool);
 }
 
-RowVectorPtr TupleSegment::toVector(
+RowVectorPtr RowSegment::toVector(
     uint32_t index,
     memory::MemoryPool* pool,
     const SelectivityVector* rows,
@@ -386,7 +384,7 @@ RowVectorPtr TupleSegment::toVector(
   const auto& chunk = chunks_.at(index);
   if (rows) {
     BOLT_USER_CHECK_EQ(
-        rows->size(), chunk.numRows, "Invalid tuple selection size");
+        rows->size(), chunk.numRows, "Invalid row selection size");
     if (rows->isAllSelected()) {
       rows = nullptr;
     }
@@ -399,7 +397,7 @@ RowVectorPtr TupleSegment::toVector(
     names.reserve(columns.size());
     types.reserve(columns.size());
     for (auto c : columns) {
-      BOLT_USER_CHECK_LT(c, type->size(), "Invalid tuple column");
+      BOLT_USER_CHECK_LT(c, type->size(), "Invalid row column");
       names.push_back(type->nameOf(c));
       types.push_back(type->childAt(c));
     }
@@ -472,4 +470,4 @@ RowVectorPtr TupleSegment::toVector(
   return result;
 }
 
-} // namespace bytedance::bolt::tuple
+} // namespace bytedance::bolt::row

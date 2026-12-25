@@ -6,17 +6,21 @@ bolt::Tuple: 新的行数据结构
 Sort/Agg/Join/Windows等算子，逻辑上就是基于行的，按行计算是更cache-friendly
 当前RowContainer实现里有如下等等问题：
   - memory layout对计算不是cache-friendly，计算的时候，value/null flag的远离，有cache miss
-  - 因为内存分配到原因，不能及时删除Row，数据在内存中堆积不能及时删除。
+  - 因为内存分配到原因，不能及时删除Row，数据在内存中堆积不能及时删除。且使用了 HashStringAllocator，但是HashStringAllocator性能不好。
   - Spill / Partitioning 有序列化成本
-  - 复杂类型被序列化成二进制，不能直接用来计算
-  - 使用了 HashStringAllocator，但是HashStringAllocator性能不好
+  - 复杂类型被序列化成二进制，不能直接用来计算，需要反序列化才能进行计算。
 
 
 新的设计思路：
 - 适配现在 Buffer Manager的实现，避免现在bolt中低效的Spill
-- 能及时删除行，降低内存使用，避免数据双份堆积
-- partitioning/shuffle 可以不做序列化。
-- 支持多种方式编码复杂类型，可以直接基于行用来计算，比如Agg里基于行进行计算。也可以复用DenseRow逻辑用来shuffle不做计算的payload
+- 保证每一行的内存在同一个 row block 和 heap block之内
+  - 方便及时删除行，降低内存使用，避免数据双份堆积
+  - 好处是 unswizzling 成本是O(N), 否则要对每个指针判断范围复杂度是 O(NlogN)
+- 支持多种方式编码复杂类型，
+  - normal encoding 可以直接基于行用来计算，比如Agg里基于行进行计算。
+  - 也可以复用DenseRow的压缩编码，比如join结果里用来shuffle不做计算的payload
+- 通过unswizzling和复杂类型编码， partitioning/shuffle 可以不做序列化
+
 
 ## Tuple Memory Layout Design
 
@@ -168,7 +172,7 @@ offset      0   8  16  24  32  33  41  49  57
 | 位置 | DuckDB TupleData | Bolt Tuple 设计 | 对读取和空间的影响 |
 | --- | --- | --- | --- |
 | 行内 ROW，如 shipping | 每层可空布局在开头集中存放有效位图，普通字段紧凑排列 | 每层按最多 8 个字段分组，NULL 位靠近字段，沿用组内对齐规则 | 两者的子字段偏移都能预计算，具体偏移和行宽不同 |
-| 行内集合入口 | 存指向 heap 的原生指针，LIST 节点以 64 位元素数开头 | 存 8 B HeapRef，含 32 位块内偏移和 32 位字节数，节点以 32 位元素数和 32 位 flags 开头 | Bolt 可直接取得完整字节范围，偏移、大小和元素数须检查 32 位上限 |
+| 行内集合入口 | 存指向 heap 的原生指针，LIST 节点以 64 位元素数开头 | 存 8 B HeapRef，含 32 位块内偏移和 32 位字节数。ARRAY 和 MAP 都把位图标志放入元素数的高位 | ARRAY 头占 4 B，MAP 头占 8 B。两者的元素数分别占 31 位和 30 位 |
 | 集合内 NULL 与对齐 | 非空子列保留有效位图，1 表示有效，定宽数据紧跟位图 | 无 NULL 时省略位图，1 表示 NULL，定宽数据按列体相对位置补齐 | 无 NULL 时可省位图，带 NULL 时可能增加 padding |
 | 字符串数组，如 shipping.tags | 每项一个 32 位长度，非 NULL 字符串的字节依次存放 | 存 N+1 个 32 位字节偏移和连续字节区 | 偏移表比长度表多 4 B，可直接用相邻两项取出任一字符串 |
 | 集合内 ROW，如 items | ROW 有效位图后按 schema 顺序连续写入各子列 | 增加 F+1 个区段偏移和每个子列的标志，F 为字段数 | 读取 qty 可直接跳过变长的 sku 列，代价是额外的区段表和列标志 |
@@ -214,22 +218,20 @@ order_id          1001
 shipping
   city            StringView("Shanghai")
   address         StringView(len=22, ptr) ──────► [  0,  22)  "Caobao Road, Caohejing"
-  tags            HeapRef{22, 34} ──────────────► [ 22,  26)  count = 4
-                                                  [ 26,  30)  flags = 1           // bit 0 = 1，后接元素 NULL 位图
-                                                  [ 30,  31)  null bitmap = 0x02  // bit 1 = 1，tags[1] 为 NULL
-                                                  [ 31,  51)  offsets = [0, 2, 2, 2, 5]
-                                                  [ 51,  56)  "CNVIP"
-items             HeapRef{56, 53} ──────────────► [ 56, 109)  ARRAY(ROW(sku, qty))
-fees              HeapRef{109, 39} ─────────────► [109, 148)  MAP(VARCHAR, INTEGER)
-payments          HeapRef{148, 20} ─────────────► [148, 152)  count = 3
-                                                  [152, 156)  flags = 0           // 无元素 NULL 位图
-                                                  [156, 168)  int32[3] = [100, 200, 325]
-rowHeapSize       168
+  tags            HeapRef{22, 30} ──────────────► [ 22,  26)  header = 0x80000004  // 4 个元素，有 NULL 位图
+                                                  [ 26,  27)  null bitmap = 0x02   // tags[1] 为 NULL
+                                                  [ 27,  47)  offsets = [0, 2, 2, 2, 5]
+                                                  [ 47,  52)  "CNVIP"
+items             HeapRef{52, 49} ──────────────► [ 52, 101)  ARRAY(ROW(sku, qty))
+fees              HeapRef{101, 35} ─────────────► [101, 136)  MAP(VARCHAR, INTEGER)
+payments          HeapRef{136, 16} ─────────────► [136, 140)  header = 3           // 3 个元素，无 NULL 位图
+                                                  [140, 152)  int32[3] = [100, 200, 325]
+rowHeapSize       152
 ```
 `shipping` 直接内连到tuple里。
 tags 在行内只占一个 8 B 的 HeapRef，引用整个数组节点。四个元素共享一张偏移表和一个字符串数据区。
-payments 是 ARRAY(INTEGER)，三个定宽元素紧跟在 8 B 数组头之后，无需偏移表。
-本行的 `rowHeapSize = 22 + 34 + 53 + 39 + 20 = 168 B`。
+payments 是 ARRAY(INTEGER)，三个定宽元素紧跟在 4 B 数组头之后，无需偏移表。
+本行的 `rowHeapSize = 22 + 30 + 49 + 35 + 16 = 152 B`。
 
 #### 引用与地址基准
 
@@ -254,17 +256,59 @@ struct HeapRef {
 
 #### Heap Block 中的 ARRAY 与 MAP
 
-非 NULL 集合以 `count:u32` 和 `flags:u32` 开头，N = count。ARRAY 的 flags 第 0 位表示元素列有 NULL 位图。
-MAP 多写一个 `valueSectionOffset:u32`，flags 第 0、1 位分别表示 keys、values 有位图。其余位保留为 0。
+每个非 NULL ARRAY 节点用一个 `uint32_t header` 保存元素数 N 和元素 NULL 位图标志。嵌套 ARRAY 的每一层都遵循同一规则。
+
+```text
+ 31 30                               0
+┌──┬──────────────────────────────────┐
+│ B│             count                │
+└──┴──────────────────────────────────┘
+ B = 1 表示头部后有元素 NULL 位图
+```
+
+```cpp
+uint32_t header = uint32_t(n) | (hasNulls ? 0x80000000u : 0u);
+uint32_t count = header & 0x7fffffffu;
+bool hasBitmap = (header & 0x80000000u) != 0;
+```
+
+低 31 位覆盖 Bolt `vector_size_t`（int32_t）的全部非负取值。每个非 NULL ARRAY 的头部由 8 B 缩至 4 B，
+包括空数组。订单中的 tags、items 和 payments 合计节省 12 B。数组本身为 NULL 时不写头部。
+
+每个非 NULL MAP 的头部从 12 B 缩至 8 B。第一个 uint32_t 的高两位分别标记键列和值列的 NULL 位图，
+第二个 uint32_t 保存值列相对于 MAP 节点起点的字节偏移，保留完整的 32 位寻址范围。
+
+```text
+ 31 30 29                            0
+┌──┬──┬───────────────────────────────┐
+│ V│ K│             count             │
+├──┴──┴───────────────────────────────┤
+│          valueSectionOffset         │
+└─────────────────────────────────────┘
+ K = 1 表示键列有 NULL 位图，V = 1 表示值列有 NULL 位图
+```
+
+```cpp
+uint32_t header = uint32_t(n) | (keysHaveNulls ? 0x40000000u : 0u)
+                              | (valuesHaveNulls ? 0x80000000u : 0u);
+uint32_t count = header & 0x3fffffffu;
+bool keyBitmap = (header & 0x40000000u) != 0;
+bool valueBitmap = (header & 0x80000000u) != 0;
+```
+
+MAP 最多包含 2³⁰−1 个键值对，写入前检查上限。例如两个键均有效且有一个值为 NULL 时，
+header 为 `0x80000002`。订单中的费用 MAP 节省 4 B，连同三个 ARRAY 共节省 16 B。
+
+
 每列的位置数都由父节点给出。NULL 集合只置父级 NULL 位，不写 payload；空集合写 N = 0 的合法节点，
 仍按类型保留需要的边界项，例如空字符串数组保留一个值为 0 的 offset。
 
 ```text
-ARRAY(BIGINT)       [N | flags] [bitmap? | pad? | int64[N]]
-ARRAY(VARCHAR)      [N | flags] [bitmap? | offsets[N+1] | bytes]
-ARRAY(ROW(a,b))     [N | flags] [row bitmap? | sections[3] | column a | column b]
-MAP(K,V)            [N | flags | valueSectionOffset] [keys column] [values column]
-ARRAY(ARRAY(T))     [N | flags] [bitmap? | offsets[N+1] | ARRAY(T) nodes]
+ARRAY(BIGINT)       [header] [bitmap? | pad? | int64[N]]
+ARRAY(VARCHAR)      [header] [bitmap? | offsets[N+1] | bytes]
+ARRAY(ROW(a,b))     [header] [row bitmap? | sections[3] | column a | column b]
+MAP(K,V)            [header | valueSectionOffset] [keys column] [values column]
+ARRAY(ARRAY(T))     [header] [bitmap? | offsets[N+1] | ARRAY(T) nodes]
 ```
 
 子列按以下规则递归编码。所有表项均为 uint32_t，槽宽遵循当前 Tuple 的标量 ABI。
@@ -280,78 +324,120 @@ ARRAY(ARRAY(T))     [N | flags] [bitmap? | offsets[N+1] | ARRAY(T) nodes]
 - **ROW 列**。以可选的 ROW 位图起点为节点起点，无位图时从区段表开始。F 个字段写 F+1 个区段偏移，
   首项指向表后第一列，末项指向节点末尾。各子区段以一个 uint32_t 列标志开始，第 0 位指示该列是否有位图，
   后接列体。每列保留 N 个位置，父 ROW 为 NULL 时不读取对应子值，也不写对应的变长内容。
-- **MAP**。keys 从 12 B 头部后开始，values 从 valueSectionOffset 开始，按同一下标配对。
+- **MAP**。keys 从 8 B 头部后开始，values 从 valueSectionOffset 开始，按同一下标配对。
   两列分别应用上述列体规则。键的合法性、比较与重复键处理沿用算子语义。
 
-#### 订单示例的四个集合如何寻址
+#### 五个 ARRAY 和 MAP 的内存布局
 
-下文的数组下标从 0 开始。集合内偏移从该集合的 HeapRef 所指位置开始计算。
-
-**收件标签 shipping.tags**。数组节点从 `tagsBase = heapBase + 22` 开始，共 34 B。
-下表按小端字节序展开。偏移表从块内偏移 31 B 处开始，读取 uint32_t 时需支持非对齐访问。
-
-| Heap Block 区间 | tags 节点内区间 | 内容 | 十六进制字节 |
-| --- | --- | --- | --- |
-| [22, 26) | [0, 4) | count = 4 | `04 00 00 00` |
-| [26, 30) | [4, 8) | flags = 1，存在 NULL 位图 | `01 00 00 00` |
-| [30, 31) | [8, 9) | bitmap，仅 bit 1 置位 | `02` |
-| [31, 35) | [9, 13) | offsets[0] = 0 | `00 00 00 00` |
-| [35, 39) | [13, 17) | offsets[1] = 2 | `02 00 00 00` |
-| [39, 43) | [17, 21) | offsets[2] = 2 | `02 00 00 00` |
-| [43, 47) | [21, 25) | offsets[3] = 2 | `02 00 00 00` |
-| [47, 51) | [25, 29) | offsets[4] = 5 | `05 00 00 00` |
-| [51, 53) | [29, 31) | CN | `43 4E` |
-| [53, 56) | [31, 34) | VIP | `56 49 50` |
-
-ARRAY 的 `flags` 是 32 位标志字段，bit 0 指示头部后是否存放元素 NULL 位图，其余位保留为 0。
-本例 `flags & 1` 为 1，读取偏移表前需跳过 ⌈4 / 8⌉ = 1 B 的位图。具体哪个元素为 NULL 由位图决定。
-数组本身是否为 NULL 由 Row Block 中 shipping.tags 的 NULL 位决定。
-
-偏移表中的值均相对字符串数据区 `dataBase = tagsBase + 29 = heapBase + 51`。
-下标 1 和 2 都对应空区间 [2, 2)，位图区分了 NULL 和空字符串。
-下标 3 对应 [2, 5)，从 `dataBase + 2 = heapBase + 53` 读取 3 B 即可得到 VIP。
-
-**商品明细 items**。两个商品共享一张 ROW 区段表，sku 和 qty 各自连续存放。
-两个 ROW 均非 NULL，因此没有 ROW 位图，区段表的起点为 `heapBase + 56 + 8`。
+把五个集合放在同一行，假设本行的 heap 切片从块内偏移 0 B 开始。示例中带 `UL` 的数按 BIGINT
+（8 B）存放，普通整数按 INTEGER（4 B）存放，浮点数按 DOUBLE（8 B）存放。
+Row Block 中每个集合占一个 8 B 的 HeapRef。下图省略行内 NULL 位等其他字段。
 
 ```text
-相对 heapBase + 56
-[ 0,  8)  count = 2, flags = 0
-[ 8, 20)  sections = [12, 33, 45]     相对 ROW 区段表起点
-[20, 41)  sku: flags = 0 | offsets = [0, 3, 5] | bytes = "A12B7"
-[41, 53)  qty: flags = 0 | int32[2] = [2, 1]
+Row Block                         Heap Block（相对 heapBase）
+HeapRef{  0, 52} ──────────────► [  0,  52)  ARRAY(BIGINT)
+HeapRef{ 52, 53} ──────────────► [ 52, 105)  ARRAY(VARCHAR)
+HeapRef{105, 72} ──────────────► [105, 177)  ARRAY(ROW(VARCHAR, INTEGER, DOUBLE))
+HeapRef{177, 80} ──────────────► [177, 257)  ARRAY(ARRAY(BIGINT))
+HeapRef{257, 54} ──────────────► [257, 311)  MAP(VARCHAR, INTEGER)
+rowHeapSize = 311
 ```
 
-读取第二件商品的数量时，先用 `sections[1] = 33` 定位 qty 子列，再跳过 4 B 列标志和第一个 4 B 整数。
-从 `heapBase + 56 + 8 + 33 + 4 + 4` 非对齐读取 INTEGER 得到 1。整个过程无需解析 sku 的偏移表或字符串。
+下面每张图从该集合的 `base = heapBase + ref.offset` 重新计数。区间均为左闭右开，单位为字节，下标从 0 开始。
 
-**附加费用 fees**。假设写入顺序为 tax、ship。键列和金额列共用两个位置，均无 NULL。
+##### 1. 定长数组 ARRAY(BIGINT)
+
+`ARRAY(1UL, 2UL, 3UL, 4UL, 5UL, 6UL)`
 
 ```text
-相对 heapBase + 109
-[ 0, 12)  count = 2, flags = 0, valueSectionOffset = 31
-[12, 31)  keys:   offsets = [0, 3, 7] | bytes = "taxship"
-[31, 39)  values: int32[2] = [125, 500]
+      0          4      12     20     28     36     44     52
+      ┌──────────┬──────┬──────┬──────┬──────┬──────┬──────┐
+      │ header=6 │  1   │  2   │  3   │  4   │  5   │  6   │
+      └──────────┴──────┴──────┴──────┴──────┴──────┴──────┘
+          4 B                6 × 8 B = 48 B
 ```
 
-查找运费时，先在 keys 中找到 ship 对应的下标 1，再从 `heapBase + 109 + 31 + 4` 读取 500 分。
-已知下标后可以直接定位金额。该格式未保存哈希索引，按键查找仍需比较键。
+元素均非 NULL，省略位图。第一个 BIGINT 紧跟 4 B 头部，位置 `i` 的地址为 `base + 4 + 8 * i`。
+读取时需支持非对齐地址。
 
-**付款金额 payments**。三个 INTEGER 均非 NULL，`flags = 0`，省略位图。每个值占 4 B。
+##### 2. 含 NULL 的字符串数组 ARRAY(VARCHAR)
+
+`ARRAY("aaaaaa", "bbbbbb", NULL, "dddddd", "eeeeee")`
 
 ```text
-相对 heapBase + 148
-[ 0,  4)  count = 3
-[ 4,  8)  flags = 0
-[ 8, 12)  payments[0] = 100
-[12, 16)  payments[1] = 200
-[16, 20)  payments[2] = 325
+[ 0,  4)  header = 0x80000005       5 个元素，有 NULL 位图
+[ 4,  5)  bitmap = 0x04             bit 2 置位
+[ 5, 29)  offsets = [0, 6, 12, 12, 18, 24]
+[29, 53)  dataBase = base + 29
+          ├─ [29, 35)  "aaaaaa"
+          ├─ [35, 41)  "bbbbbb"
+          ├─ [41, 41)  NULL
+          ├─ [41, 47)  "dddddd"
+          └─ [47, 53)  "eeeeee"
 ```
 
-本例中第 i 个元素的地址为 `heapBase + 148 + 8 + 4 * i`。下标 2 对应块内区间 [164, 168)，读出 325。
+六个偏移均相对 `dataBase`。下标 2 的两个边界都是 12，NULL 不占字符串字节。
+下标 3 的字符串从 `dataBase + 12` 开始，长度为 `18 - 12 = 6 B`。
 
-整行复制到另一个 heap block 时，只需更新 address 的外部指针和四个 HeapRef 的块内偏移。
-四个集合的内部布局保持不变，整个 168 B 切片可一次复制。
+##### 3. 行数组 ARRAY(ROW(a VARCHAR, b INTEGER, c DOUBLE))
+
+`ARRAY(ROW("aa", 1, 2.0), ROW("bb", 2, 4.0))`
+
+```text
+[ 0,  4)  header = 2                两个 ROW 均有效
+[ 4, 72)  rowBase = base + 4
+          ├─ [ 4, 20)  sections = [16, 36, 48, 68]   表示每列的offset
+          ├─ [20, 40)  a: VARCHAR
+          │  ├─ [20, 24)  flags = 0
+          │  ├─ [24, 36)  offsets = [0, 2, 4]
+          │  └─ [36, 40)  bytes = "aabb"
+          ├─ [40, 52)  b: INTEGER
+          │  ├─ [40, 44)  flags = 0
+          │  └─ [44, 52)  int32[2] = [1, 2]
+          └─ [52, 72)  c: DOUBLE
+             ├─ [52, 56)  flags = 0
+             └─ [56, 72)  double[2] = [2.0, 4.0]
+```
+
+两个 ROW 共享一张区段表，三个字段各自成列。`sections` 相对 `rowBase`，而 a 列的 `offsets` 相对
+`base + 36`。读取第二个 ROW 的 c 字段时，从 `rowBase + sections[2] + 4 + 8 = base + 64`
+直接读出 4.0。其中 4 B 跳过列标志，8 B 跳过第一个 DOUBLE。
+
+##### 4. 嵌套数组 ARRAY(ARRAY(BIGINT))
+
+`ARRAY(ARRAY(1UL, 2UL), ARRAY(3UL, 4UL), ARRAY(5UL, 6UL))`
+
+```text
+[ 0,  4)  header = 3
+[ 4, 20)  offsets = [0, 20, 40, 60]
+[20, 80)  dataBase = base + 20
+          ├─ [20, 40)  [20, 24) header = 2  │ [24, 40) int64[2] = [1, 2]
+          ├─ [40, 60)  [40, 44) header = 2  │ [44, 60) int64[2] = [3, 4]
+          └─ [60, 80)  [60, 64) header = 2  │ [64, 80) int64[2] = [5, 6]
+```
+
+外层偏移表以 `dataBase` 为起点。每个子数组都有自己的 4 B 头部和 16 B 数据，直接嵌在外层数据区。
+例如 `[1][0]` 的地址为 `dataBase + offsets[1] + 4 = base + 44`，读出 3。
+
+##### 5. 值含 NULL 的 MAP(VARCHAR, INTEGER)
+
+`MAP("hello" -> 100, "world" -> 200, "oops" -> NULL)`
+
+```text
+[ 0,  4)  header = 0x80000003       3 个键值对，只有值列有 NULL 位图
+[ 4,  8)  valueSectionOffset = 38
+[ 8, 38)  keys: VARCHAR
+          ├─ [ 8, 24)  offsets = [0, 5, 10, 14]
+          └─ [24, 38)  bytes = "helloworldoops"
+[38, 54)  values: INTEGER
+          ├─ [38, 39)  bitmap = 0x04
+          ├─ [39, 42)  padding = 00 00 00
+          └─ [42, 54)  int32[3] = [100, 200, 0]
+```
+
+`valueSectionOffset` 相对 MAP 起点，键偏移表相对 `base + 24`。值列从 `base + 38` 开始，
+1 B 位图加 3 B 填充使第一个 INTEGER 距值列起点 4 B。键 `"oops"` 对应下标 2，位图的 bit 2 为 1，
+因此值为 NULL。其定宽槽 `[50, 54)` 仍保留并写零。
 
 #### 递归计长、写入和读取
 
@@ -654,7 +740,16 @@ class TupleSegment {
 读回时校验偏移和长度都在切片内，用 `heapBase + heapBlockOffset + offsetInPart` 恢复指针，
 将 `baseHeapPtr` 初始化为当前块首地址。后续本地重定位仍按块基址差值处理。
 
-仅含原生标量的文件沿用 BTUPLES1。包含复杂类型或逻辑类型的文件使用 BTUPLES2，版本标识后紧跟 1 B 的 complexFormat。
+按整个 schema（含嵌套字段）选择所需的最高文件版本。BTUPLES2 起，版本标识后紧跟 1 B 的 complexFormat。
+
+| 文件版本 | 写入条件 |
+| --- | --- |
+| BTUPLES1 | 仅含原生标量 |
+| BTUPLES2 | 含逻辑类型或 ROW，且不含 ARRAY 和 MAP |
+| BTUPLES3 | 含 ARRAY 且不含 MAP，ARRAY 头为 4 B |
+| BTUPLES4 | 含 MAP，MAP 头为 8 B，ARRAY 头为 4 B |
+
+读端拒绝包含旧版 8 B ARRAY 头或 12 B MAP 头的文件，避免把原 flags 字段误读为数据。
 [TuplesFile](../../bolt/tuple/TuplesFile.cpp) 递归写入类型，ROW 保存字段数和字段名，ARRAY 和 MAP 的子类型数量由类型决定。
 原生类型用 1 B 的 TypeKind 标识。逻辑类型用 `0xff` 加类型名标识，DECIMAL 再写入各占 1 B 的 precision 和 scale。
 DATE 和两种 INTERVAL 按名称恢复。TIMESTAMP WITH TIME ZONE 等无参数自定义类型要求读写两端均已注册。
@@ -729,7 +824,8 @@ pin 时有效，`readChunk` 返回拥有独立数据的 RowVector。
 ### 复杂类型扩展的验收用例
 
 - 对两种写入模式分别验证定长 ROW 不分配 heap、父 ROW 为 NULL、非空 ROW 的子字段全为 NULL，以及含长字符串和集合的多级 ROW。
-- 对照上面的 34 B 样例逐字节验证，覆盖空集合、NULL 集合、空字符串、NULL 元素和非对齐读取。
+- 对照上面的 30 B tags 样例逐字节验证，覆盖空集合、NULL 集合、空字符串、NULL 元素和非对齐读取。
+- 检查 MAP 头中键列、值列位图标志的四种组合，覆盖空 MAP、NULL MAP 和键值对数超过 30 位上限的情况。
 - 对 ARRAY(ROW)、MAP(VARCHAR, ARRAY(BIGINT)) 及字典、常量和非连续 selection，比较直接读取、还原 RowVector 与原始输入。
 - 在非零 part 偏移下强制 heap 换址、跨块重排行和文件往返。校验内联字符串引用、HeapRef 基准及集合内部字节，确认重新 pin 不遍历集合元素。
 - 覆盖超大行、计长溢出、截断的区段表、回退的 offsets、越过本行边界的引用及未知文件版本。

@@ -649,6 +649,13 @@ O(P + N × V)，不含 pin、I/O 和构建行地址的成本。
 
 ### 聚合状态与输出移交
 
+新 Row 的存储层只接收物理布局参数。执行层从每个 `AggregateInfo::function` 直接生成
+[`row::RowOptions::Accumulator`](../../bolt/row/RowLayout.h#L30)，其中包含 `size`、`alignment`
+和拟新增的 `bool needsNullBit{true}`。这是按槽保存的布局参数，每个分组的可写状态保存在行内。
+`RowLayout` 计算各槽的偏移和可选 NULL 位，`RowMetadata`、`RowSegment` 和 `RowsFile`
+均不持有执行层对象、函数指针或生命周期回调。聚合函数的绑定和调用见
+[按行聚合的执行层与存储层分工](2-row-based-agg.md#213-执行层与存储层分工)。
+
 不可变 grouping keys 可以直接使用上述单调分配策略。可变 accumulator 在更新期间由聚合函数
 管理其外部内存。第一阶段只处理定长状态。后续支持变长状态时，若同一物理行还引用 key heap，
 封存时需将 key 和导出的状态一起按整行重新规划，或把 payload 放入独立 Segment。
@@ -665,8 +672,9 @@ Partial Agg 输出 cursor 记录消费进度。读者持有 pin 期间不得复�
 
 | 层次 | 语义 |
 |---|---|
-| `RowLayout` | layout descriptor |
-| `RowMetadata` | types/aggregate/ layout |
+| `RowOptions::Accumulator` | 单个聚合槽的宽度、对齐及独立 NULL 位需求 |
+| `RowLayout` | 字段和聚合槽的物理偏移、NULL 位及行宽 |
+| `RowMetadata` | 行类型、布局选项及据此计算的 RowLayout |
 | `RowSegment` | 管理 row blocks / heap blocks的生命周期 |
 | `RowChunk` | 逻辑扫描批次，类似arrow batch概念，一个bolt::RowVector对应一个RowChunk |
 | `RowChunkPart` | 同一个 row block 的连续行，以及至多一个 heap block 的连续切片 |
@@ -679,6 +687,7 @@ Partial Agg 输出 cursor 记录消费进度。读者持有 pin 期间不得复�
 
 ```c++
 class RowLayout {
+  std::vector<RowField> accumulators;
   std::vector<uint32_t> keyOffs;
   std::vector<uint32_t> keyNullsOffs;
   std::vector<uint32_t> payloadOffs;
@@ -691,12 +700,12 @@ class RowLayout {
   uint32_t nextOff;
 };
 
-class RowMetadata {
-  // Shuffle 时 需要序列化
-  RowLayout layout;
+struct RowMetadata {
+  explicit RowMetadata(RowTypePtr type, RowOptions options = {});
 
-  std::vector<TypePtr> types;
-  size_t alignment;
+  const RowTypePtr type;
+  const RowOptions options;
+  const RowLayout layout;
 };
 
 // 每个 part 覆盖 count 个完整行。切片偏移均相对于各自的块首。
@@ -739,8 +748,10 @@ class RowSegment {
 读回时校验偏移和长度都在切片内，用 `heapBase + heapBlockOffset + offsetInPart` 恢复指针，
 将 `baseHeapPtr` 初始化为当前块首地址。后续本地重定位仍按块基址差值处理。
 
-所有 schema 使用同一种文件格式。footer 以 8 B 的版本标识 `0x1812251605080001` 开头，紧跟 1 B 的 `complexFormat`，
+当前所有 schema 使用同一种文件格式。footer 以 8 B 的版本标识 `0x1812251605080001` 开头，紧跟 1 B 的 `complexFormat`，
 纯标量文件也保留该字段。ARRAY 和 MAP 节点分别使用 4 B 和 8 B 的头部。
+当前版本的聚合槽只记录宽度和对齐。支持省略独立 NULL 位时需升级格式，写入 `needsNullBit`，
+读旧版本时按 `true` 重建槽布局。聚合重载和编码兼容性由执行层校验。
 
 [RowsFile](../../bolt/row/RowsFile.cpp) 递归写入类型，ROW 保存字段数和字段名，ARRAY 和 MAP 的子类型数量由类型决定。
 原生类型用 1 B 的 TypeKind 标识。逻辑类型用 `0xff` 加类型名标识，DECIMAL 再写入各占 1 B 的 precision 和 scale。
@@ -805,11 +816,6 @@ struct HashFunctionEvaluator 支持 Row 的数据结构
   - [RowsFileFooter / RowsFile](../../bolt/row/RowsFile.h)
   - 先不改算子。
 
-第一步支持普通标量列（含 VARCHAR 和 VARBINARY），预留定长 accumulator 槽位。
-后续扩展已支持由上述标量递归组成的 ROW、ARRAY 和 MAP，类型深度上限为 64。
-暂不支持顶层为 NULL 的行和变长聚合状态。文件读写要求两端使用相同的
-Bolt 标量 ABI。`append` 每次生成一个 chunk，`pinPart` 返回的行和字符串地址仅在持有
-pin 时有效，`readChunk` 返回拥有独立数据的 RowVector。
 
 验收测试见 [RowTest.cpp](../../bolt/row/tests/RowTest.cpp)，单独使用 `bolt_new_row_test` 目标。以下命令构建并运行 Debug 单测。
 

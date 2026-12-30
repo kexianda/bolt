@@ -1,3 +1,8 @@
+min / max：VARCHAR / VARBINARY / UNKNOWN	SingleVarcharAccumulator：16B StringView 或 invalid sentinel
+min / max：ARRAY / MAP / ROW   SingleValueAccumulator
+min(x,n) / max(x,n) MinMaxNAccumulator<T,Compare>：n + vector heapValues
+
+
 
 可以把完整布局画成下面这样，[] 表示可选部分：
 

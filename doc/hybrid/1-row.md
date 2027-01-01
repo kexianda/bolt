@@ -654,7 +654,7 @@ O(P + N × V)，不含 pin、I/O 和构建行地址的成本。
 和拟新增的 `bool needsNullBit{true}`。这是按槽保存的布局参数，每个分组的可写状态保存在行内。
 `RowLayout` 计算各槽的偏移和可选 NULL 位，`RowMetadata`、`RowSegment` 和 `RowsFile`
 均不持有执行层对象、函数指针或生命周期回调。聚合函数的绑定和调用见
-[按行聚合的执行层与存储层分工](2-row-based-agg.md#213-执行层与存储层分工)。
+[按行聚合的执行层与存储层分工](2-row-based-agg.md#执行层与存储层分工)。
 
 不可变 grouping keys 可以直接使用上述单调分配策略。可变 accumulator 在更新期间由聚合函数
 管理其外部内存。第一阶段只处理定长状态。后续支持变长状态时，若同一物理行还引用 key heap，
@@ -743,7 +743,9 @@ class RowSegment {
 
 
 ## 序列化
-本地 spill 使用上面的重新 pin 流程。跨进程传输时，文件只记录 part 的行范围和 heap 切片，
+BufferManager 驱逐本地块后，读回原块使用上面的重新 pin 流程。
+[Hash Agg 的算子级 Spill](2-row-based-agg.md#spill) 需要封存组状态并释放原表，即使在本机读回，
+也和跨进程传输共用下面的文件偏移约定。文件只记录 part 的行范围和 heap 切片，
 不记录运行时的 `baseHeapPtr`。写出时将非内联字符串指针编码为相对该 heap 切片首地址的偏移。
 读回时校验偏移和长度都在切片内，用 `heapBase + heapBlockOffset + offsetInPart` 恢复指针，
 将 `baseHeapPtr` 初始化为当前块首地址。后续本地重定位仍按块基址差值处理。

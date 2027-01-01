@@ -1,6 +1,6 @@
 Row-based Aggregation Design
 
-# 动机和新的设计
+# 动机和目标
 Agg 按行计算更加cache-friendly, Partial Agg -> Project(Partitioning) -> Shuffle -> Final Agg 这条Pipeline上, 目前bolt实现有如下问题：
 - 计算的时候，跳行计算，cache miss rate高
 - 虽然加了row-based的spill 和 shuffle，但还是有 row-row(partial agg) / row-column(final agg)转换
@@ -14,6 +14,7 @@ Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入沿用同一份固定�
 - 按行计算: 如果input是 row batch(比如目前的final agg)，按行读，按行更新agg function state
 - Agg 的getOutput执行时，及时释放内存，不让数据双份积累
 - Spill时，不做行列转换，直接按行Spill，按行进行merge
+- 支持包括复杂类型在内的所有类型
 
 # 2. 详细设计和实现
 
@@ -32,9 +33,7 @@ Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入沿用同一份固定�
    - 若null flag 可以编码进 state，尽量编码进去，节省空间的同时可以避免访问 null flag。
 
 
-### 2.2 计算态与封存后的 Row
-
-#### 按重载选择物理布局
+## 2.2 agg function state 计算时与输出时在Row中的格式
 
 计划阶段为每个聚合选择下列路径，Partial 输出、Shuffle 两端和 Spill 读写端共同使用这份约定。
 
@@ -43,15 +42,15 @@ Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入沿用同一份固定�
   计算时直接按约定布局初始化和更新。封存时冻结源槽，保留其 NULL 表示。分区、排序或回收空闲行需要搬移数据时，
   整槽复制 `accumulatorFixedWidthSize()` 字节，若有独立 NULL 位则同步复制该位。槽内字段不拆分、不重排，不申请 heap。
   随 Row Block 写出和读回原始 bytes，不调用 accumulator 序列化接口。只有整行布局、行顺序和块所有权都满足要求时，才能直接移交 Row Block。
+
+- **StringView**, 如果inline，直接**原槽传输**, 如果有变长部分由HashStringAllocator分配，那么spill或输出的时候复制buffer到heap block，更新row block里指针。
+  重新读的时候，指针进行unswizzling操作。
+
 - **按值导出**。含指针、容器元素区或外部索引等行外存储的状态，按绑定的 intermediate type
   导出到 [普通 Row 布局]，由读端按值合并。两种路径可共存于同一行。给 Aggregate 接口加上
- ```cpp
-  virtual extractValues(char* rowBlock, int32_t numGroups, heapBlock* result);
-  virtual extractAccumulators(char* rowBlock, int32_t numGroups, heapBlock* result);
- ```
-   `StringView` 类型，如果inline，直接**原槽传输**， 如果有变长部分，buffer复制到heap block，更新row block里指针。
 
-#### avg(numeric)
+
+### avg(numeric)
 例如 `avg(BIGINT)` 的逻辑中间类型仍为 `ROW(DOUBLE, BIGINT)`。内部 Row 直接使用`SumCount<double>`的 16 B 槽。
 从建组到读回，`sum` 和 `count` 始终位于槽内偏移 0 和 8，无需创建嵌套 ROW 或为两个子字段分配 NULL 位。
 
@@ -67,7 +66,7 @@ Partial Agg 输出、Shuffle、Spill 和 Final Agg 输入沿用同一份固定�
 首次有效更新清除标记，低 63 位保存计数。所有更新和合并在加法前检查结果不超过 `INT64_MAX`。
 该编码只用于内部 Row，现有 Vector 边界保留各自的 intermediate 语义。
 
-#### avg(DECIMAL)
+### avg(DECIMAL)
 
 新的 Row 直接保存 `LongDecimalWithOverflowState` 的计算态布局。`sum` 和 `overflow` 保持原有位宽，
 只将 `count` 改为按 `uint64_t` 读写的 `countAndNull`：bit 63 为 NULL 标记，低 63 位保存计数。
@@ -110,7 +109,7 @@ constexpr uint64_t kDecimalCountMask = kDecimalNull - 1;
 原槽传输要求读写端使用相同约定，并检查块长度及校验信息。
 该约定用于采用 `LongDecimalWithOverflowState` 的重载；Spark `DecimalSum` 的布局不因此改变。
 
-#### first/last 的紧凑状态字节
+### first/last 的紧凑状态字节
 
 拟用值槽加一个 `uint8_t flags` 替换 first/last 的 `std::optional`，计算态和封存态共同遵循以下状态编码。
 bit 7 表示 agg state 为 NULL，即尚未记录输入；bit 0 为 `valueIsNull`，表示已记录的值为 SQL NULL。
@@ -148,7 +147,7 @@ struct FirstLastRowState {
 封存时将获选值导出为 StringView 或 HeapRef，并保留同一 flags；它们仍有行外数据，不能传输可写状态中的指针。
 NULL 和空状态不产生 heap 内容。新 Row first/last 的 `needsNullBit()` 返回 false，判空、更新与提取均读取 flags。
 
-#### min/max-by-N 的等宽计算态与封存态
+### min/max-by-N 的等宽计算态与封存态
 
 拟将 min/max-by-N 的 Queue 本体移到行外 RuntimeState，在固定行中使用
 `union { RuntimeState* runtime; HeapRef frozen; }`。C++ union 不能包含引用成员，因此不能使用 `Queue&`。
@@ -186,7 +185,7 @@ Row 批次或 Segment 元数据标记 union 当前为计算态还是封存态，
 计算态的 destroy 释放 RuntimeState 及其资源；封存态仅由输出批次管理 row/heap block，不按指针销毁。
 等宽只统一固定槽尺寸，仍需执行候选数据封存及指针到 HeapRef 的转换；封存后两块数据才直接随 Row Spill / Shuffle。
 
-#### array_agg、collect_list、collect_set 的等宽状态槽
+### array_agg、collect_list、collect_set 的等宽状态槽
 
 拟将这些集合聚合的可写容器本体移到行外，在新 Row 固定槽内用运行时指针与 HeapRef 共用 union。
 C++ union 不允许引用成员，因此 `union { ValueList&; HeapRef ref; }` 的设计意图使用指针实现：
@@ -223,33 +222,8 @@ union 的有效成员由批次或 Segment 阶段元数据标记，复用 min/max
 计算态由聚合算子释放容器和元素资源，封存态由输出批次管理 row/heap block。
 在原地切换或清理路径中先保存运行时指针，再切换成员，保证资源仅释放一次；进程指针不写入文件。
 
-#### 独立 NULL 位
 
-拟在 `Aggregate` 中新增以下接口，由具体重载决定是否需要在行上分配独立 NULL 位。
-
-```cpp
-virtual bool needsNullBit() const {
-  return true;
-}
-```
-
-该属性和能否原槽传输分别判断。例如 BIGINT sum 需要独立 NULL 位，仍可原槽传输。
-
-| 重载 | `needsNullBit()` | Row 中的空状态 |
-| --- | --- | --- |
-| sum(BIGINT) | `true` | 独立 NULL 位区分没有有效输入与和为 0 |
-| avg 的 16 B 槽 | `false` | `count` 的 bit 63 置位表示 NULL |
-| DECIMAL 的 `LongDecimalWithOverflowState` 32 B 槽 | `false` | `countAndNull` 的 bit 63 置位表示 NULL，低 63 位保存计数 |
-| first/last 的紧凑槽 | `false` | flags 的 bit 7 表示空状态，bit 0 表示已记录的值为 NULL |
-| count、count_if | `false` | 初始计数为 0，结果永不为 NULL |
-
-`GroupingSet` 从 `AggregateInfo::function` 读取该属性，直接填入 [RowOptions::Accumulator](../../bolt/row/RowLayout.h#L30)。
-[RowLayout](../../bolt/row/RowLayout.cpp#L220) 将当前固定为 `true` 的可空标记改为该属性。
-只有需要独立位的字段才占用 NULL 位图。组内没有此类字段时省去该组的 NULL byte。混合组只为这些字段编号。
-当 `needsNullBit()` 返回 `false` 时，由聚合函数自己初始化、判空和更新，不能仅将 `nullMask_` 设为零后继续调用
-[通用 NULL 辅助函数](../../bolt/exec/Aggregate.h#L362)。列批次仍按函数批量处理，写入同一计算槽时也必须遵循选定编码。
-
-#### 计算态与封存布局对照
+### 计算态与封存布局对照
 
 下表按具体重载列出 `accumulatorFixedWidthSize()` 对应的字节数。偏移和宽度均以 B 为单位，布局从槽首地址开始.
 封存列描述目标设计。“原槽”表示保留左侧全部字节，具体重载通过下文合并契约的检查后启用。其余行按值导出。`HeapRef` 占 8 B，记录相对 heap block 首地址的偏移和字节数。
@@ -366,7 +340,7 @@ struct MinMaxByNState {
 假设数组起点距 heap block 首地址 64 B，下面省略行头、数组 NULL 位和槽间填充。
 
 ```text
-计算态      [SumCount 16 B: 30.0, 2] [vector 32 B] ──► 7, 8
+计算态      [SumCount 16 B: 30.0, 2] [RuntimeState* 8 B] ──► 7, 8
                      │ 原槽                  │ 按值导出
 封存态      [SumCount 16 B: 30.0, 2] [HeapRef{64, 20}]    rowHeapSize = 20
 Heap Block  [64, 68) count=2   [68, 76) 7                [76, 84) 8
@@ -375,7 +349,276 @@ Heap Block  [64, 68) count=2   [68, 76) 7                [76, 84) 8
 两个非空元素只需 4 B 头部和 16 B 数据。空数组仍写头部，NULL 数组只置 NULL 位，不占 heap。
 写文件时按 [RowsFile 的偏移约定](1-row.md#序列化) 转换引用。读回后可直接遍历元素，无需重建来源组的容器。
 
-### 2.1.3 执行层与存储层分工
+
+### Spill
+
+**分组 Hash Agg 在输入期发生 Spill 后，输出阶段采用 Sort Merge Agg。** 每次回收内存时，把表中各组的
+中间状态按分组键排成有序序列（run）并写出。后续输入仍可在新表上做 Hash Agg。输入结束后，
+按 key 多路归并所有 run，每次只维护一个可写目标组。若直到输出期才首次 Spill，组已经计算完毕，只需保存和读回剩余组。
+
+| 触发时机 | 写出内容 | 读回方式 |
+| --- | --- | --- |
+| 输入期 [`kAggregateInput`](../../bolt/exec/GroupingSet.cpp#L1115) | 当前表中所有组的中间状态。沿用一个逻辑分区，每次可产生多个有序 run | [`noMoreInput()`](../../bolt/exec/GroupingSet.cpp#L222) 将剩余非空表也写成 run，再按相同 key 合并 |
+| 输出期首次回收 [`kAggregateOutput`](../../bolt/exec/HashAggregation.cpp#L760) | 从 `resultIterator_` 指向的下一个组开始，按遍历顺序写出未消费的后缀 | 顺序读回，每组输出一次，省去[排序](../../bolt/exec/Spiller.cpp#L796)和跨组归并 |
+
+沿用 Bolt 的 Spill 启用条件和回收时机。建表前检查所有聚合是否支持封存和读回合并，任一重载不支持时整组走原路径。
+新路径直接在 Row 上写入、比较和合并，去掉
+[`getOutputWithSpill`](../../bolt/exec/GroupingSet.cpp#L1210) 的临时 RowContainer 和
+[`copyKeyAndUpdateGroups`](../../bolt/exec/GroupingSet.cpp#L1356) 中逐函数构造的中间 Vector。
+下文的分批读写和归并接口为拟新增设计。
+
+#### 输入期生成有序 run
+
+1. **冻结当前表**。在输入批次之间暂停更新，按排序工作区预算依次收集一批逻辑行号。每批按完整的
+   `GROUP BY` 键稳定排序，形成一个独立 run。只排序行号，比较时 pin 对应的 key 块。
+   写出时按同一排列读取 key 和 payload，两个 Segment 的 part 边界可以不同。多个独立排序的批次不能直接拼成一个 run。
+2. **按排序结果封存**。按目标字节数将一个 run 切成多批完整的行，批次边界可以落在同一个 key 内。
+   定长、自包含的槽连同可选 NULL 位按原样搬移。例如 `SumCount<double>` 始终占 16 B，保留 count 高位，
+   不构造 `ROW(sum, count)`。有行外数据的槽按 `purpose = Spill` 准备并写入，长字符串和集合随行写入 Heap Block。
+   例如 `collect_list` 的 8 B 槽写入 `HeapRef`，运行时容器指针留在源组。排序可能复制整行，原槽无需序列化。
+3. **提交并释放**。写完一个 run 的数据和元数据后才将它加入可读列表。`GroupingSet` 销毁已提交且仍归自己所有的源状态，
+   在最后一个引用释放后回收源块。整张表写完后释放哈希索引和剩余内存，再接收新输入。
+   写失败或取消时停止发布，清理临时文件并销毁尚未释放的状态，已提交的组不能再次写出。
+
+保留现有的[自适应 bypass](../../bolt/exec/GroupingSet.cpp#L1164)。分组基数高时，后续输入可以跳过
+哈希查找，每条输入独立产生一行中间状态。因此同一 run 内也可能有多个相同 key，只有一个 run 时仍需检查相邻行。
+
+#### run 的存储与读取
+
+一个 run 对应一个有序输入流。执行层记录 Spill 类型、run 生成序号、分组键比较规则及[合并契约](#合并契约)。
+流内每批记录行数、数据长度和 part 范围，按 [RowsFile 的偏移约定](1-row.md#序列化) 写入 Row Block 和对应的
+Heap Block 切片。文件中的长字符串和 `HeapRef` 都相对所属 part 的 heap 切片定位。读回时检查边界，
+恢复非内联 `StringView` 和块内 `HeapRef`，集合内部的偏移表保持不变。
+
+当前 [`RowsFile::read`](../../bolt/row/RowsFile.cpp#L377) 读取整个 Segment。拟复用其批内编码，增加按批追加和顺序读取能力。
+执行层为每个 run 实现一个 [`MergeStream`](../../bolt/exec/TreeOfLosers.h#L49) 游标，只持有当前批及受预算限制的预读数据。
+游标用逻辑行号定位，比较和合并期间持有对应的 pin，消费完一批即可释放。
+BufferManager 单独驱逐已封存的块时，仅需[重新 pin 并修复引用](1-row.md#重新-pin-与-unswizzling)，
+不会生成新 run 或触发聚合。含运行时指针的可写状态在封存前保持 pin。
+
+#### 多路归并与按行聚合
+
+复用 [`TreeOfLosers`](../../bolt/exec/Spill.cpp#L449) 选择最小 key 的输入流。run 内排序、流间比较和
+同组判断共用分组键语义，比较结果为零当且仅当哈希聚合判为同组，覆盖 NULL、NaN、正负零和复合键。
+相同 key 优先取较早生成的 run，run 内保持原顺序，避免改变本地 first/last 和列表追加的先后次序。
+run 序号只用于选择输入流，不参与同组判断。
+
+使用 [`next()`](../../bolt/exec/TreeOfLosers.h#L131) 逐行取出最小值，与当前组持有的 key 比较。
+这样能同时处理同一路和不同路的重复 key，无需为每行记录下一行是否相等。以下为一次 `getOutput` 的伪代码，
+`merge` 和 `active` 保留到下一次调用。
+
+```cpp
+while (auto* stream = merge.next()) {
+  const auto row = stream->current();  // 本次 pop 前有效
+  if (active && !sameGroup(active->key(), row)) {
+    emitAndRelease(active, output);    // 输出接管完整组，清空 active
+  }
+  if (!active) {
+    active = newGroupWithOwnedKey(row);
+  }
+  mergeRow(*active, row);
+  stream->pop();
+  if (output.full()) {
+    return output;                     // 下一组的首行已并入 active
+  }
+}
+if (active) {
+  emitAndRelease(active, output);       // 所有流结束，最后一组只输出一次
+}
+return output;
+```
+
+`mergeRow` 复用 Final Agg 的单行 JIT 合并逻辑。原槽通过 `mergeAccumulator` 更新目标槽，按值导出的字段直接遍历
+Row 视图。目标组在 `pop()` 前复制需要保留的 key 和变长值，不能留存输入批次的地址。换批、换 part 和切换输入流
+都不结束当前组。只在 key 改变或所有流结束时输出完整组，输出批次的字节阈值在组边界检查。
+Partial 按 Partial 语义封存中间状态，Final / Single 才提取最终值。
+
+例如两个 run 中的 `avg` 槽如下，括号表示槽内的 sum 和 count。即使 R1 的两条 A 分属两批，
+也要等读到 B 才结束 A，得到 `(100, 4)`，Final 输出 `25`。
+
+```text
+R0    A(30, 2)                 C(9, 1)
+R1    A(60, 1)  A(10, 1)       B(8, 1)
+归并  A(30, 2)  A(60, 1)  A(10, 1)  B(8, 1)  C(9, 1)
+```
+
+#### 输出期回收与内存上限
+
+输出期首次 Spill 沿用上述封存和分批存储，跳过排序。写入成功后将输出游标切换到文件首批，已交给下游的行不再写出。
+读回时，若封存布局和输出语义一致，直接移交批次。否则逐组从只读槽生成所需输出，必须使用可写状态的函数
+先将该行合入空组再提取结果，不能把 `HeapRef` 当作容器指针。已经进入有序归并的算子继续推进原游标，
+不再对尚未合完的组执行 `kAggregateOutput`。
+
+输入期预留排序行号、封存临时空间和写缓冲的预算，保证触发回收时仍能写出一批。
+归并前为当前组和输出批预留内存，再按每路输入批、预读和解压空间的开销及可用文件描述符决定归并路数 K。
+多路归并至少要能同时读取两路并写出一批，预算不足时先取消预读、缩小批次，仍不足则报告资源不足。
+run 过多时按生成顺序将相邻的至多 K 路归并成更长的 run，中间轮只重排已封存的行并修复引用，
+最后一轮才合并聚合状态。新 run 提交后再删除对应的旧文件。限制 K 能控制输入缓冲的峰值，
+单个超大组的 `collect_list` 等可写状态仍需单独计入内存预算，超过可用内存且无法回收时按现有内存限制报错。
+
+
+### Shuffle
+
+
+# 3. 接口设计和实现
+## 3.1 Aggregate & agg function state（TAccumulator）
+###  3.1.1 NULL 位
+拟在 `Aggregate` 中新增以下接口，由具体重载决定是否需要在行上分配独立 NULL 位。
+```cpp
+virtual bool needsNullBit() const {
+  return true;
+}
+```
+
+
+### 3.1.2 extractValue
+**按值导出**， 需要给`Aggregate`添加
+ ```cpp
+  virtual extractValues(char* rowBlock, int32_t numGroups, char* heapBlockResult);
+  virtual extractAccumulators(char* rowBlock, int32_t numGroups, char* heapBlockResult);
+ ```
+ 把 agg function state的值转成 由Row heap block的内存，分别处理 partial results / final results。
+
+
+## 3.2 行列混合计算的接口
+
+**保留普通 `RowVector` 作为批次接口，每个 `RowViewVector` 只描述如何读取封存 Row 中的一列。**
+[CompositeRowVector](CompositeRowVector.md) 在 Partial 输出时既保留行内 key，又提取一份 key 列。
+新路径中，key 和聚合状态都只存一份。分区计算直接读 key，Shuffle 和 Final Agg 直接读整行。
+只有需要普通列向量的消费者才触发列物化。
+
+以 `GROUP BY k`、计算 `avg(x), collect_list(y)` 的 Partial 输出为例，分区 Project 增加 PID 后的结构如下。
+
+```text
+RowVector                              共享同一批封存 Row
+  childAt(0)  FlatVector<int32_t>  PID    新计算的列
+  childAt(1)  RowViewVector        k   ──► key Segment     columns[0]
+  childAt(2)  RowViewVector        avg ──► payload Segment accumulators[0]  16 B
+  childAt(3)  RowViewVector        list ─► payload Segment columns[0]        8 B HeapRef
+```
+
+这里列号是投影后的逻辑位置。两个 Segment 也可以合并为一个，物理字段由布局绑定决定。
+PID 只用于分区，不写入聚合行。投影、调换列顺序和重复引用 key 都不复制 key 的值。
+
+### 3.2.1 视图接口
+
+首期拟在 `bolt_row` 中实现 `row::RowViewVector`，继承 [LazyVector](../../bolt/vector/LazyVector.h#L135)，
+沿用 `LAZY` 编码和现有的 `RowVector::childAt()`。同一列的相邻值相距 `rowStride`，NULL 位也分散在各行，
+不能将首个槽地址当作 [DecodedVector 所需的连续 FLAT 缓冲区](../../bolt/vector/DecodedVector.cpp#L310)。
+下面是拟新增的接口，省略构造函数和校验代码。
+
+```cpp
+class RowViewVector final : public LazyVector {
+ public:
+  static std::shared_ptr<RowViewVector> create(
+      memory::MemoryPool* pool,
+      std::shared_ptr<const RowBatchView> batch,
+      column_index_t channel);
+
+  const RowBatchView& batch() const;
+  column_index_t channel() const;
+  bool isNullAt(vector_size_t i) const override;
+  bool mayHaveNulls() const override;
+
+  template <typename T>
+  T valueAt(vector_size_t i) const;
+  RowStructView structAt(vector_size_t i) const;
+  RowArrayView arrayAt(vector_size_t i) const;
+  RowMapView mapAt(vector_size_t i) const;
+
+  VectorPtr slice(vector_size_t offset, vector_size_t length) const override;
+  bool isWritable() const override { return false; }
+
+ private:
+  std::shared_ptr<const RowBatchView> batch_;
+  column_index_t channel_;
+};
+
+std::optional<RowBatchView> tryBindRows(
+    const RowVector& input,
+    std::span<const column_index_t> channels);
+```
+
+- **批次与列**。`RowBatchView` 共享一份只读批次资源，包含布局、各 Segment 的 part 范围及 pin、逻辑行映射和列绑定表。
+  `channel` 索引这张表，绑定项含逻辑类型、Segment、普通字段或原槽、物理序号及读取规则。
+  `type()`、`size()` 分别返回逻辑列类型和当前视图行数。child 不分配值数组、NULL 位图或逐行指针数组。
+- **直接读列**。在未加载的视图上，`isNullAt(i)` 判断逻辑值是否为 NULL，`mayHaveNulls()` 根据绑定保守回答，不触发加载。
+  非空后用 `valueAt<T>(i)` 按值读标量，允许非对齐加载。`StringView` 的长内容和嵌套视图借用已 pin 的内存。
+  普通 ROW 逐层检查父级 NULL，ARRAY、MAP 复用 [RowColumnView](../../bolt/row/RowSegment.h#L57) 访问元素、键和值。
+- **直接读行**。算子每批调用一次 `tryBindRows`，只检查请求的列。要求这些 child 均为未物化的视图，引用同一批次、
+  相同逻辑行映射，且物理布局与消费端兼容。成功时返回按请求顺序投影的批视图，内部共享原有 pin。
+  父行有额外 NULL、列被替换、映射不一致或存在未支持的字典包装时返回 `nullopt`，走普通列路径。
+  不能仅凭某个 child 是视图就透传整行。
+
+例如分区 Project 可以在进入表达式求值前按批选择读取路径。下面的 `keyChannels` 是输入列号，
+`hashRowKeys` 和 `hashVectorKeys` 表示同一分区算法的两种输入方式。
+
+```cpp
+const column_index_t keyChannels[] = {0};
+if (auto keys = row::tryBindRows(*input, keyChannels)) {
+  hashRowKeys(*keys, selectedRows, seed, partitions);
+} else {
+  hashVectorKeys(*input, keyChannels, selectedRows, seed, partitions);
+}
+```
+
+行路径在批次入口绑定读取器。单列算子也可以用 `child->as<row::RowViewVector>()` 检查具体类型，
+在未加载时直接调用 `isNullAt(i)` 和 `valueAt<T>(i)`。仅检查 `isLazy()` 无法区分 Row 视图与普通延迟加载列。
+
+#### 行定位和生命周期
+
+逻辑行号 `i` 先经切片或筛选映射为源行号，再在相应 Segment 中定位 part。连续输入只记起点和长度，
+筛选、重排或重复行共享一份索引。各 Segment 的 part 边界可以不同。设 `j` 为 part 内行号，则
+
+```cpp
+const char* row = pin.rows() + j * layout.rowStride;
+const char* slot = row + field.offset;
+```
+
+普通字段从 `layout.columns` 取偏移，原槽从 `layout.accumulators` 取偏移。
+`HeapRef` 用 `pin.heapBase() + ref.offset` 解析。按行扫描时，以各 Segment 下一处 part 边界切分连续区间，
+每个区间只绑定一次基址、步长和 NULL 掩码，行循环内无需逐列查找 part 或做类型转换。
+
+发布前由生产者完成封存、校验和 [pinPart](../../bolt/row/RowSegment.cpp#L342)。同一批的列共享 pin，
+即使父 RowVector 先释放，单独保留的 child 或 slice 仍可读。最后一个批视图或 loader 释放后才能解除相关 pin。
+借出的字符串和集合视图不得越过该生命周期。长时间保留少量行时可将所需列复制到独立向量，释放对原批次的引用。
+只发布封存态，计算态 union 中的 RuntimeState 指针不能作为 HeapRef 暴露。
+
+#### 逻辑值与原槽
+
+列接口遵循 SQL 类型，原槽只通过已验证布局的批视图供合并和传输使用。例如 `avg(BIGINT)` 的 child 类型为
+`ROW(DOUBLE, BIGINT)`，底层是 16 B 的 `SumCount<double>`。`structAt(i)` 按绑定读取 sum 并屏蔽 count 的最高位。
+空源槽在 Presto 中表现为 NULL，在 Spark 中表现为非空的 `(0, 0)`。Final Agg 则直接按 2.2 的规则合并原槽。
+需要特殊解释的槽由执行层绑定可独立存活的只读解码规则，不能捕获生产算子的裸指针，也不把这些规则写入 RowMetadata。
+未提供所需逻辑读法的重载在规划时回退，不能把原槽强转成普通 ROW。
+
+#### 物化边界和算子接入
+
+1. **分区 Project**。在 [EvalCtx 加载字段](../../bolt/expression/EvalCtx.cpp#L316) 和
+   [HashFunctionEvaluator 解码列](../../bolt/functions/sparksql/Hash.cpp#L1149) 之前识别支持的分区表达式。
+   绑定 key 视图，按原算法、seed、参数顺序和 NULL 规则逐行计算 PID。只为 PID 分配普通列。
+
+2. **Shuffle 和 Final Agg**。Writer 单独读 PID，对其余列调用 `tryBindRows`，核对完整输出字段映射后按分区搬移行。
+   Reader 在校验和地址修复后重建视图。Final 按批绑定 key 与聚合状态，进入后文的 `addInput` 行循环。
+
+3. **普通列表达式**。通过 [VectorLoader](../../bolt/vector/LazyVector.h#L89) 的 `loadInternal` 只物化所访问的 child，
+   由 LazyVector 缓存结果。按 `RowSet` 的逻辑下标写入长度至少为 `resultSize` 的独立向量，深拷贝变长内容。
+   [RowSegment::toVector](../../bolt/row/RowSegment.cpp#L379) 会紧凑输出选中行，可复用其字段读取逻辑，
+   稀疏选择不能直接拿紧凑向量作缓存。避免调用父 [RowVector::loadedVector()](../../bolt/vector/ComplexVector.cpp#L492)，它会加载并替换所有 child。
+4. **切片、共享和写入**。未加载的 `slice` 仅调整逻辑行范围。因 [LazyVector 只能加载一次](../../bolt/vector/LazyVector.cpp#L268)，
+   每个独立投影或切片创建自己的 child 和 loader，只共享只读批次。加载后通过缓存列读取，只有本次请求的行保证有效。
+   之后若还需读取其他行，从原批次创建新的视图。已加载的 child 不再参与原槽绑定。
+   写入、复用或 resize 前先将目标列替换为独立可写向量，禁止修改封存 Row。首期不启用 ValueHook 下推。
+
+验收时对照普通 Vector 路径检查 PID 和聚合结果。分区 Project → Shuffle → Final 全程统计 key 的 loader 调用次数应为零。
+另测仅访问一列、稀疏选择、重复投影、跨 part 切片、父向量先释放、长字符串、嵌套 NULL、空集合以及写入隔离。
+
+
+### TODO：
+1. 删除Row 的时候，有的agg function state是需要调用destroy函数的，如何在RowMetadata里实现调用 agg 的destory function
+2.
+
+### 执行层与存储层分工
 
 **新 Row 聚合路径完全独立于 [`exec::Accumulator`](../../bolt/exec/RowContainer.h#L54)。**
 仅旧 RowContainer 路径保留 [`GroupingSet::accumulators()`](../../bolt/exec/GroupingSet.cpp#L383) 和相应的建表接口。
@@ -401,9 +644,11 @@ for (const auto& info : aggregates_) {
 - **建表与绑定**。新 Row 的分组索引直接使用 `RowSegment` 和 `RowMetadata` 定位组行，建表接口不接收旧描述符列表。
   `RowLayout::accumulators[i]` 对应 `aggregates_[i]` 的可写槽。`GroupingSet` 将槽偏移和可选 NULL 位绑定给
   `info.function`。全局聚合在单行上使用同一布局。变长状态的分配统计由执行层维护，与封存后的 `rowHeapSize` 分开。
+
 - **封存与读回**。按逻辑聚合序号绑定源和目标。原槽传输绑定物理槽，按值导出用 `info.intermediateType` 生成普通字段。
   混合布局中两者分别索引，例如 avg 对应封存布局的第一个聚合槽，collect_list 对应第一个按值导出的字段。
   读端依据映射绑定本地重载，文件只传递类型、布局和编码信息。
+
 - **生命周期**。`AggregateInfo::function` 持有 [`Aggregate`](../../bolt/exec/Aggregate.h)。
   `GroupingSet` 直接调用它的 `initializeNewGroups`、更新和合并方法、`extractValues` 和 `destroy`。
   `RowSegment` 只管理块和 pin。含进程内指针的可写状态在使用期间保持 pin，封存前不能直接写入 RowsFile。
@@ -463,19 +708,12 @@ for (const auto& info : aggregates_) {
 [Spark](../../bolt/functions/sparksql/aggregates/AverageAggregate.cpp#L58) 输出 `(0, 0)`，两者最终结果均为 NULL。
 只有跨到该边界时才将内部计数字段解码为对应表示，不能把带标记的计数当成有符号 BIGINT 输出。
 
-## 执行路径
-
-### 启用条件
-
-启用条件:
- - JIT 已开启、
- - 无 sortingKeys、mayPushdown 为 false，排除 DISTINCT
- - 首期仅仅支持 sum / avg / min(numeric)/max(numeric) / min(Varchar)；后续在拓展到其他agg functions
 
 ### addInput
 
-Partial 使用现有 addRawInput / addSingleGroupRawInput。Final 和 Spill merge 按批 pin，定位分组键，
-查找或创建目标组，再按行执行该组的聚合更新。全局聚合复用单组入口。拟在 [Aggregate](../../bolt/exec/Aggregate.h) 增加以下接口，示意签名如下。
+Partial 使用现有 addRawInput / addSingleGroupRawInput。Final 按批 pin 输入，通过哈希表查找或创建目标组。
+[Spill 归并](#多路归并与按行聚合) 按有序输入的相邻 key 确定当前组，无需查哈希表。两者共用同一段按行合并逻辑。
+全局聚合复用单组入口。拟在 [Aggregate](../../bolt/exec/Aggregate.h) 增加以下接口，示意签名如下。
 
 ```cpp
 virtual bool supportRowBasedComputing() const { return false; }
@@ -519,13 +757,18 @@ if ((srcCount & kNull) == 0) {
 ### getOutput、Shuffle 与 Spill
 
 1. **封存**。冻结原槽，仅为按值导出的字段准备和写入中间值。若复用不可变 key 块，变长 payload 放入独立 RowSegment，两个 Segment 按逻辑行号对应。共用 Segment 时按完整行规划同一个 heap 切片。
-2. **分区**。分区表达式直接读取 key。重排行时同步移动 key 和 payload，原槽按字节搬移，只修复需要重定位的引用。连续切片满足布局和所有权要求时直接移交。
+2. **Shuffle 分区**。分区表达式直接读取 key。重排行时同步移动 key 和 payload，原槽按字节搬移，只修复需要重定位的引用。连续切片满足布局和所有权要求时直接移交。
 3. **传输**。[RowsFile 的现有 footer](../../bolt/row/RowsFile.cpp#L145) 对 accumulator 仅记录 size 和 alignment。拟扩展格式并升级版本，按逻辑聚合序号记录原槽或按值导出的选择、对应物理字段及合并契约中的布局信息。Shuffle 与 Spill 共用描述，按批记录，无需给每行加类型头。旧读端使用预先协商的兼容路径。
 4. **读回**。发布 View 前校验布局、槽范围、对齐、NULL 编码、逻辑行数以及每个 part 的范围。校验 `rowHeapSize`、引用所属行、集合长度、子区段边界及偏移单调性。所有长度运算检查溢出。
-5. **Spill**。按 key 排序，分批生成有序 Row run。跨 run 的相同 key 复用 Final 的逐槽合并逻辑。仅由本地 BufferManager 驱逐并重新 pin 的块沿用本地地址修复流程。
+5. **[Spill](#spill)**。输入期写有序 run，输入结束后按 key 多路归并。输出期首次 Spill 只顺序写出和读回未消费的组。
 6. **内存仲裁**。输出 cursor 记录已消费的逻辑行。写入完成且读者释放 View 后解除对应 pin。只有 writer、下游及后续 part 均不再引用时才能释放逻辑块。仲裁时优先释放已消费块，再按批 spill，保留当前批所需的 pin 和写出空间。
 
+
 ## 实现顺序与验收
+
+启用条件:
+ - JIT 已开启、
+ - 无 sortingKeys、mayPushdown 为 false，排除 DISTINCT
 
 | 阶段 | 范围 | 重点验证 |
 | --- | --- | --- |
@@ -553,6 +796,15 @@ array_agg、collect_list、collect_set 验证计算态和封存态固定槽均�
 并验证同宽异构槽、错误版本及非法 NULL 编码会被拒绝。
 DECIMAL 原槽另外覆盖正负净溢出、溢出抵消、低 63 位计数上限、未对齐切片读取和空状态初始化。
 验证 32 B 源槽与文件读回字节一致、没有 Heap Block 分配或独立 NULL 位，且旧 RowContainer 的序列化仍按原契约工作。
+
+Spill 验收以同一输入不触发 Spill 的结果为基线，分别强制以下场景。
+
+- 输入期触发一次或多次回收，覆盖空尾表、非空尾表、单个 run、混合 Hash Agg 与 bypass 的多个 run。
+  相同 key 跨 part、批次和 run，每个输出批只容纳一组，验证首尾组无丢失或重复，覆盖 NULL、NaN、正负零和多列键。
+- 限制归并路数强制多轮归并，验证 first/last 和 collect_list 的本地顺序，检查原槽字节、长字符串换址和集合边界。
+  统计同时打开的文件数、峰值 pin 字节数及当前组的行外内存，确认读端不加载整个 run。
+- 输出部分结果后首次回收，核对落盘行数等于未消费组数，排序和多路归并次数均为零。
+  在写入、提交和归并时注入失败或取消，检查文件清理、pin 释放和源状态单次销毁。
 
 每阶段覆盖 Spark 和 Presto 的实际重载、Partial → Shuffle → Final、Spill 多路归并及内存仲裁。
 对照同一输入的 Vector 基线，浮点结果采用原聚合测试的误差规则。
